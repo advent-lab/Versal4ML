@@ -1,0 +1,69 @@
+{
+  "logical": [
+    {
+      "name": "input_quant_input_aie",
+      "op_type": "input",
+      "dialect": "AIE2",
+      "inputs": [],
+      "outputs": [
+        "input_quant_input"
+      ],
+      "traits": {},
+      "metadata": {
+        "layer_class": "Input",
+        "source_layer": "input_quant_input"
+      }
+    },
+    {
+      "name": "qfc1_aie",
+      "op_type": "dense",
+      "dialect": "AIE2",
+      "inputs": [
+        "layer2_out"
+      ],
+      "outputs": [
+        "layer3_out"
+      ],
+      "traits": {
+        "fused_activation": {
+          "activation": "relu"
+        }
+      },
+      "metadata": {
+        "n_in": 128,
+        "n_out": 256,
+        "use_bias": true,
+        "layer_class": "Dense",
+        "source_layer": "qfc1"
+      }
+    },
+    {
+      "name": "qfc2_aie",
+      "op_type": "dense",
+      "dialect": "AIE2",
+      "inputs": [
+        "layer3_out"
+      ],
+      "outputs": [
+        "layer6_out"
+      ],
+      "traits": {
+        "fused_activation": {
+          "activation": "linear"
+        }
+      },
+      "metadata": {
+        "n_in": 256,
+        "n_out": 64,
+        "use_bias": true,
+        "layer_class": "Dense",
+        "source_layer": "qfc2"
+      }
+    }
+  ],
+  "kernels": [],
+  "physical": {
+    "placements": {},
+    "plan": {}
+  }
+}
