@@ -4,3 +4,8 @@ __pycache__
 examples/*
 src/aie4ml.egg*
 .env/*
+
+
+keras_model/**
+
+*proj_aie*
