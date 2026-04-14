@@ -49,7 +49,7 @@ class LowerToAieIr(ModelOptimizerPass):
             graph.add_tensor(
                 TensorVar(
                     name=input_var.name,
-                    shape=input_var.shape,
+                    shape=_canon(input_var.shape),
                     precision=_precision_of(input_var),
                 )
             )
@@ -160,7 +160,28 @@ class LowerToAieIr(ModelOptimizerPass):
             meta['perm'] = [int(x) for x in perm]
             meta['data_format'] = layer.get_attr('data_format')
 
-        meta['layer_class'] = layer.class_name
+        if layer.class_name == 'Dot':
+            # Dot with axes contracts two activation tensors — map to MatMul.
+            # Rank-1: (batch, K) x (batch, K) → (batch, 1)
+            # Rank-2: (batch, M, K) x (batch, K, N) → (batch, M, N)
+            inp1 = layer.get_input_variable(layer.inputs[0])
+            inp2 = layer.get_input_variable(layer.inputs[1])
+            meta['input_roles'] = ['lhs', 'rhs']
+            meta['use_bias'] = False
+
+            axes_cfg = layer.get_attr('axes', 1)
+            if isinstance(axes_cfg, int):
+                ax_a = ax_b = int(axes_cfg) - 1  # convert keras axis (with batch) to shape index
+            else:
+                ax_a = int(axes_cfg[0]) - 1
+                ax_b = int(axes_cfg[1]) - 1
+            K = int(inp1.shape[ax_a])
+            dims_a = [inp1.shape[i] for i in range(len(inp1.shape)) if i != ax_a]
+            dims_b = [inp2.shape[i] for i in range(len(inp2.shape)) if i != ax_b]
+            meta['n_in'] = K
+            meta['n_out'] = int(np.prod(dims_a + dims_b)) if (dims_a or dims_b) else 1
+
+        meta['layer_class'] = 'MatMul' if layer.class_name == 'Dot' else layer.class_name
         if is_pointwise_dense(layer):
             meta['source_class'] = layer.class_name
             meta['layer_class'] = 'Dense'
@@ -206,6 +227,8 @@ class LowerToAieIr(ModelOptimizerPass):
     def _map_op_type(self, layer) -> str:
         if layer.class_name in ('Dense',) or is_pointwise_dense(layer):
             return 'dense'
+        if layer.class_name == 'Dot':
+            return 'matmul'
         if layer.class_name == 'Transpose':
             return 'transpose'
         return layer.class_name.lower()
