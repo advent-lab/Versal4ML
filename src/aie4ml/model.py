@@ -163,47 +163,6 @@ class AIEModel:
     def report(self):
         return read_aie_report(self)
 
-    def dump(self, *, attr: bool = False) -> None:
-        """Print the AIE LogicalIR graph to stdout.
-
-        Args:
-            attr: If True, also print per-node attributes (artifacts, traits,
-                  metadata, directives).
-        """
-        import pprint
-
-        ctx = self.context
-        logical = ctx.ir.logical
-
-        sep = '=' * 64
-        print(f'\n{sep}')
-        print(f'AIEModel LogicalIR  '
-              f'({len(logical.nodes)} nodes, {len(logical.tensors)} tensors)')
-        print(sep)
-        print(f'  graph inputs : {logical.input_tensor_names}')
-        print(f'  graph outputs: {logical.output_tensor_names}')
-        print()
-
-        for i, node in enumerate(logical.nodes):
-            in_strs  = [f'{t.name}{list(t.shape)}' for t in node.inputs]
-            out_strs = [f'{t.name}{list(t.shape)}' for t in node.outputs]
-            print(f'  [{i:02d}] {node.op_type:<24} name={node.name!r}')
-            print(f'       dialect={node.dialect}')
-            print(f'       inputs : {in_strs}')
-            print(f'       outputs: {out_strs}')
-            if attr:
-                for section, data in (
-                    ('artifacts',   node.artifacts),
-                    ('traits',      {k: v.data for k, v in node.traits.items()}),
-                    ('metadata',    node.metadata),
-                    ('directives',  node.directives),
-                ):
-                    if data:
-                        print(f'       {section}:')
-                        for line in pprint.pformat(data, width=80).splitlines():
-                            print(f'         {line}')
-            print()
-
 
 def from_hls4ml(model) -> AIEModel:
     if not hasattr(model, CONTEXT_ATTR):
