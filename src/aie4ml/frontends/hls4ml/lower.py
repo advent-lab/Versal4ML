@@ -156,6 +156,12 @@ class LowerToAieIr(ModelOptimizerPass):
             act = (layer.get_attr('activation', '') or '').lower()
             if act:
                 meta['activation'] = act
+
+        if layer.class_name == 'Softmax':
+            meta['input_roles'] = ['lhs']
+            axis = layer.get_attr('axis')
+            meta['softmax_axis'] = int(axis) if axis is not None else -1
+
         if layer.class_name == 'Transpose':
             meta['input_roles'] = ['lhs']
             perm = layer.get_attr('perm')
@@ -235,6 +241,8 @@ class LowerToAieIr(ModelOptimizerPass):
             return 'matmul'
         if layer.class_name == 'Transpose':
             return 'transpose'
+        if layer.class_name == 'Softmax':
+            return 'softmax'
         return layer.class_name.lower()
 
     def _normalize_transpose_perm(self, node: OpNode, output_shape) -> None:
