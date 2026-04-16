@@ -28,5 +28,9 @@ class AIEPass:
 
 def run_aie_passes(ctx: AIEBackendContext, passes: Iterable[AIEPass]) -> None:
     """Run a sequence of AIE passes once in the declared pipeline order."""
+    trace = ctx.aie_config.get('TraceIR', False)
     for p in passes:
         p.transform(ctx)
+        if trace:
+            from .trace import dump_logical_ir
+            dump_logical_ir(ctx, tag=p.name)

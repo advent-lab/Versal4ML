@@ -30,10 +30,25 @@ def _make_hls4ml_pass(aie_pass_instance):
             self.name = aie_pass_instance.name
 
         def transform(self, model):
-            return self._aie.transform(model)
+            result = self._aie.transform(model)
+            _trace_if_enabled(model, self.name)
+            return result
 
     _Wrapper.__name__ = type(aie_pass_instance).__name__
     return _Wrapper
+
+
+def _trace_if_enabled(model, pass_name: str) -> None:
+    """Dump the logical IR after a pass if TraceIR is enabled in AIEConfig."""
+    from ...ir import get_backend_context
+    try:
+        ctx = get_backend_context(model)
+    except RuntimeError:
+        return
+    if not ctx.aie_config.get('TraceIR', False):
+        return
+    from ...passes.trace import dump_logical_ir
+    dump_logical_ir(ctx, tag=pass_name)
 
 
 class AIEBackend(Backend):
@@ -181,6 +196,7 @@ class AIEBackend(Backend):
         namespace=None,
         write_tar=False,
         compute_dtype=None,
+        trace_ir=False,
         **_,
     ):
         device_info = copy.deepcopy(self._get_device_info(part))
@@ -214,6 +230,7 @@ class AIEBackend(Backend):
                 'MaxMemTileInPorts': int(device_info['MaxMemTileInPorts']),
                 'MaxMemTileOutPorts': int(device_info['MaxMemTileOutPorts']),
                 **({'ComputeDtype': compute_dtype} if compute_dtype else {}),
+                **({'TraceIR': True} if trace_ir else {}),
             },
             'HLSConfig': {},
             'WriterConfig': {

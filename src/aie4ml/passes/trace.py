@@ -1,0 +1,304 @@
+"""IR trace utility — dumps the full IR state after each pass."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import IO, Optional
+
+
+# Module-level counter for ordering dump files.
+_pass_counter: int = 0
+
+
+def format_precision(prec) -> str:
+    """Format a precision intent as a short human-readable string."""
+    if prec is None:
+        return 'None'
+    from ..aie_types import FloatIntent, QuantIntent
+    if isinstance(prec, QuantIntent):
+        return f'fixed<{prec.width},{prec.frac}>'
+    if isinstance(prec, FloatIntent):
+        return f'{prec.format.value}({prec.width}b)'
+    return repr(prec)
+
+
+def dump_logical_ir(ctx, tag: str = '', file: Optional[IO] = None) -> None:
+    """Write a human-readable snapshot of the full IR (logical + execution + physical).
+
+    When tracing is enabled the dump is written to a numbered file under
+    ``<output_dir>_ir/``.  The console gets a one-line pointer.
+
+    Parameters
+    ----------
+    ctx : AIEBackendContext
+        The backend context whose IR to dump.
+    tag : str
+        Label for this snapshot (e.g. the pass name).
+    file : IO, optional
+        Console output stream.  Defaults to sys.stdout.
+    """
+    global _pass_counter
+    _pass_counter += 1
+
+    console = file or sys.stdout
+    trace_dir = _trace_dir(ctx)
+
+    if trace_dir is not None:
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        filename = f'{_pass_counter:02d}_{_sanitize(tag)}.txt'
+        filepath = trace_dir / filename
+        with open(filepath, 'w') as f:
+            _write_snapshot(f, ctx, tag)
+        console.write(f'[TraceIR] wrote {filepath}\n')
+        console.flush()
+    else:
+        _write_snapshot(console, ctx, tag)
+
+
+def _trace_dir(ctx) -> Optional[Path]:
+    """Return the IR trace directory, or None if file tracing is not configured."""
+    try:
+        output_dir = ctx.project_config.output_dir
+    except AttributeError:
+        return None
+    if output_dir is None:
+        return None
+    return Path(str(output_dir) + '_ir')
+
+
+def _sanitize(name: str) -> str:
+    """Sanitize a pass name for use as a filename component."""
+    return name.replace(' ', '_').replace('/', '_').replace('\\', '_')
+
+
+# ---------------------------------------------------------------------------
+# Full snapshot writer
+# ---------------------------------------------------------------------------
+
+def _write_snapshot(out: IO, ctx, tag: str) -> None:
+    """Write a full IR snapshot (logical + execution + physical) to the given stream."""
+    sep = '=' * 64
+
+    out.write(f'{sep}\n')
+    out.write(f' IR after: {tag}\n')
+    out.write(f'{sep}\n')
+
+    _write_logical_section(out, ctx)
+    _write_execution_section(out, ctx)
+    _write_physical_section(out, ctx)
+
+    out.write(f'{sep}\n')
+    out.flush()
+
+
+# ---------------------------------------------------------------------------
+# Logical IR
+# ---------------------------------------------------------------------------
+
+def _write_logical_section(out: IO, ctx) -> None:
+    graph = ctx.ir.logical
+
+    out.write('\n--- Logical IR ---\n')
+
+    # Tensors
+    out.write('\nTensors:\n')
+    for name in graph.input_tensor_names:
+        tv = graph.tensors.get(name)
+        if tv:
+            _write_tensor(out, tv, label='[INPUT]')
+
+    for name, tv in graph.tensors.items():
+        if name in graph.input_tensor_names:
+            continue
+        label = '[OUTPUT]' if name in graph.output_tensor_names else ''
+        _write_tensor(out, tv, label=label)
+
+    # Nodes
+    out.write('\nNodes:\n')
+    for node in graph.nodes:
+        out.write(f'\n  {node.name}  [{node.op_type}]\n')
+
+        for i, t in enumerate(node.inputs):
+            role = ''
+            roles = node.metadata.get('input_roles', [])
+            if i < len(roles):
+                role = f' ({roles[i]})'
+            param = ' [param]' if t.is_parameter else ''
+            out.write(f'    in:  {t.name}  {format_precision(t.precision)}{role}{param}\n')
+
+        for t in node.outputs:
+            out.write(f'    out: {t.name}  {tuple(int(x) for x in t.shape)}  {format_precision(t.precision)}\n')
+
+        if node.traits:
+            for tname, trait in node.traits.items():
+                out.write(f'    trait: {tname} = {trait.data}\n')
+
+        _write_metadata(out, node)
+
+
+# ---------------------------------------------------------------------------
+# Execution IR
+# ---------------------------------------------------------------------------
+
+def _write_execution_section(out: IO, ctx) -> None:
+    execution = ctx.ir.execution
+    instances = list(execution)
+    if not instances:
+        return
+
+    out.write('\n--- Execution IR ---\n\n')
+
+    for inst in instances:
+        cfg = inst.config
+        out.write(f'  {inst.name}  variant={cfg.variant_id}\n')
+        out.write(f'    template={cfg.param_template}  graph={cfg.graph_name}\n')
+
+        # Ports
+        if cfg.ports:
+            for tensor_name, binding in cfg.ports.inputs.items():
+                out.write(f'    port.in:  {tensor_name}  group={binding.group}  count={binding.count}\n')
+            for tensor_name, binding in cfg.ports.outputs.items():
+                out.write(f'    port.out: {tensor_name}  group={binding.group}  count={binding.count}\n')
+
+        # IO route
+        if cfg.io_route:
+            for direction in ('inputs', 'outputs'):
+                routes = cfg.io_route.get(direction, {})
+                for tensor_name, mode in routes.items():
+                    out.write(f'    io_route.{direction}: {tensor_name} = {mode}\n')
+
+        # Key parameters (variant-specific)
+        params = cfg.parameters
+        if params and hasattr(params, '__dataclass_fields__'):
+            _write_params(out, params)
+
+        out.write('\n')
+
+
+def _write_params(out: IO, params) -> None:
+    """Write key fields from a variant's parameters dataclass."""
+    fields = params.__dataclass_fields__
+    skip = {'io_shapes'}  # too verbose
+    for name in fields:
+        if name in skip:
+            continue
+        val = getattr(params, name)
+        if isinstance(val, dict) and len(str(val)) > 120:
+            out.write(f'    param.{name}:\n')
+            for k, v in val.items():
+                out.write(f'      {k}: {v}\n')
+        else:
+            out.write(f'    param.{name} = {val}\n')
+
+
+# ---------------------------------------------------------------------------
+# Physical IR
+# ---------------------------------------------------------------------------
+
+def _write_physical_section(out: IO, ctx) -> None:
+    physical = ctx.ir.physical
+
+    has_placements = bool(physical.placements)
+    has_plan = bool(physical.plan)
+    if not has_placements and not has_plan:
+        return
+
+    out.write('\n--- Physical IR ---\n')
+
+    # Placements
+    if has_placements:
+        out.write('\nPlacements:\n')
+        for node_name, loc in physical.placements.items():
+            out.write(f'  {node_name:<24s} col={loc.get("col")}  row={loc.get("row")}\n')
+
+    # Memory plan state
+    plan = physical.plan
+    entries = plan.get('_memory_plan_state', {})
+    if hasattr(entries, '__iter__') and not isinstance(entries, dict):
+        # entries is a state object — try its .entries attribute
+        pass
+
+    state = plan.get('_memory_plan_state')
+    if state is not None and hasattr(state, 'entries'):
+        out.write('\nMemory entries:\n')
+        for entry in state.entries:
+            _write_memory_entry(out, entry)
+
+    # Buffers
+    buffers = plan.get('buffers')
+    if isinstance(buffers, list) and buffers:
+        out.write('\nBuffers:\n')
+        for buf in buffers:
+            if isinstance(buf, dict):
+                out.write(f'  {buf.get("tensor", "?")}  size={buf.get("size_bytes", "?")}  '
+                          f'addr={buf.get("address", "?")}\n')
+            else:
+                out.write(f'  {buf}\n')
+
+    out.write('\n')
+
+
+def _write_memory_entry(out: IO, entry) -> None:
+    """Write a single memory plan entry."""
+    tensor = getattr(entry, 'tensor', '?')
+    producer = getattr(entry, 'producer', None)
+    producer_name = producer.name if producer and hasattr(producer, 'name') else str(producer)
+    producer_ports = getattr(entry, 'producer_ports', '?')
+    topology = getattr(entry, 'topology_kind', None)
+    realization = getattr(entry, 'realization_kind', None)
+    graph_output = getattr(entry, 'graph_output', False)
+
+    consumers = getattr(entry, 'consumers', [])
+    consumer_names = []
+    for c in consumers:
+        if hasattr(c, 'consumer') and hasattr(c.consumer, 'name'):
+            consumer_names.append(c.consumer.name)
+        else:
+            consumer_names.append(str(c))
+
+    parts = [f'  {tensor:<24s}']
+    parts.append(f'producer={producer_name}({producer_ports}p)')
+    if consumer_names:
+        parts.append(f'consumers={consumer_names}')
+    if graph_output:
+        parts.append('[graph_output]')
+    if topology:
+        parts.append(f'topology={topology}')
+    if realization:
+        parts.append(f'realization={realization}')
+    out.write('  '.join(parts) + '\n')
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _write_tensor(out, tv, label: str = '') -> None:
+    shape_str = str(tuple(int(x) for x in tv.shape))
+    prod = tv.producer.name if tv.producer else 'None'
+    cons = [c.name for c in tv.consumers] if tv.consumers else []
+    param = ' [param]' if tv.is_parameter else ''
+    tag = f'  {label}' if label else ''
+    out.write(
+        f'  {tv.name:<24s} {shape_str:<20s} prec={format_precision(tv.precision):<20s} '
+        f'producer={prod}{param}{tag}\n'
+    )
+    if cons:
+        out.write(f'  {"":24s} {"":20s} consumers={cons}\n')
+
+
+_METADATA_KEYS = (
+    'layer_class', 'n_in', 'n_out', 'use_bias', 'activation',
+    'softmax_axis', 'perm', 'source_layer',
+)
+
+
+def _write_metadata(out, node) -> None:
+    parts = []
+    for key in _METADATA_KEYS:
+        val = node.metadata.get(key)
+        if val is not None:
+            parts.append(f'{key}={val}')
+    if parts:
+        out.write(f'    meta: {", ".join(parts)}\n')

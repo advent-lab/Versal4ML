@@ -123,6 +123,10 @@ class LowerToAieIr(ModelOptimizerPass):
         for out_var in model.get_output_variables():
             graph.mark_graph_output(out_var.name)
 
+        if ctx.aie_config.get('TraceIR', False):
+            from ...passes.trace import dump_logical_ir
+            dump_logical_ir(ctx, tag='lower_to_aie_ir')
+
         return True
 
     def _collect_metadata(self, layer, node) -> None:
