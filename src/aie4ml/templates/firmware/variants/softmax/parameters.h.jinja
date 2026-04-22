@@ -1,0 +1,17 @@
+{% set P = L.op_impl.parameters %}
+struct {{L.struct_name}} {
+  using data_t   = {{P.precision.lhs.c_type}};
+  using result_t = {{P.precision.output.c_type}};
+  static constexpr int N_ELEMENTS   = {{P.n_elements}};
+  static constexpr int SOFTMAX_DIM  = {{P.softmax_dim}};
+  static constexpr int SOFTMAX_AXIS = {{P.softmax_axis}};
+  static constexpr int BATCH_SIZE   = {{P.batch_size}};
+  static constexpr int col_placement = {{L.placement.col}};
+  static constexpr int row_placement = {{L.placement.row}};
+  // Placeholder parallelism constants — matches the CAS_NUM/CAS_LENGTH interface
+  // used by top_graph.h.jinja for port array sizing and connection loops.
+  static constexpr unsigned CAS_NUM    = 1;
+  static constexpr unsigned CAS_LENGTH = 1;
+  static_assert(N_ELEMENTS % 16 == 0,
+                "N_ELEMENTS must be a multiple of 16 for AIE vector processing");
+};

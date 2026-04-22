@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .families.matmul import DenseOpImplVariant, MatmulOpImplVariant
+from .families.softmax import SoftmaxOpImplVariant
 
 
 def register_builtin_op_impls(registry) -> None:
@@ -19,6 +20,17 @@ def register_builtin_op_impls(registry) -> None:
                 {'lhs': 16, 'rhs': 16, 'output': 16, 'acc': 32, 'bias': 32, 'lhs_c_type': 'bfloat16'},
                 {'lhs': 32, 'rhs': 32, 'output': 32, 'acc': 32, 'bias': 32, 'lhs_c_type': 'float'},
             ),
+            supported_input_modes=('direct', 'memtile', 'plio', 'auto'),
+            supported_output_modes=('direct', 'memtile', 'plio', 'auto'),
+        )
+    )
+
+    registry.register(
+        SoftmaxOpImplVariant(
+            variant_id='softmax.v1',
+            op_type='softmax',
+            supported_generations=('AIE-ML', 'AIE-MLV2'),
+            supported_precisions=({'lhs': 8, 'output': 8},),
             supported_input_modes=('direct', 'memtile', 'plio', 'auto'),
             supported_output_modes=('direct', 'memtile', 'plio', 'auto'),
         )

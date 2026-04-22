@@ -1141,6 +1141,49 @@ def resolve_scalars(ctx: LayerResolveContext) -> None:
     scalars['io_shapes'] = _resolve_io_shapes(ctx)
 
 
+def resolve_softmax_scalars(ctx: LayerResolveContext) -> None:
+    """Resolve Softmax-specific scalar attributes.
+
+    Computes the effective reduction axis, the size of that axis,
+    total element count, batch size, and io_shapes.  No tiling or
+    parallelism is involved — Softmax runs as a single-tile kernel.
+    """
+    scalars = ctx.attributes.scalars
+
+    lhs_tensor = _input_tensor_for_role(ctx, 'lhs')
+    if lhs_tensor is None:
+        lhs_tensor = next((t for t in ctx.node.inputs if not t.is_parameter), None)
+    if lhs_tensor is None:
+        raise RuntimeError(f'{ctx.layer_name}: missing input tensor for softmax scalar resolution.')
+
+    shape = [int(x) for x in lhs_tensor.shape]
+    rank = len(shape)
+
+    axis = ctx.node.metadata.get('softmax_axis', -1)
+    axis = int(axis)
+    if axis < 0:
+        axis = rank + axis
+    if axis < 0 or axis >= rank:
+        raise ValueError(f'{ctx.layer_name}: softmax_axis {axis} out of range for rank {rank}.')
+
+    scalars['softmax_axis'] = axis
+    scalars['softmax_dim'] = shape[axis]
+    scalars['n_elements'] = int(1)
+    for d in shape:
+        scalars['n_elements'] *= int(d)
+    scalars['batch_size'] = shape[0]
+
+    # io_shapes: logical == real == padded (no tiling for softmax)
+    io_shapes: Dict[str, Any] = {'inputs': {}, 'outputs': {}}
+    for t in ctx.node.inputs:
+        logical = [int(x) for x in t.shape]
+        io_shapes['inputs'][t.name] = {'logical': logical, 'real': logical, 'padded': logical}
+    for t in ctx.node.outputs:
+        logical = [int(x) for x in t.shape]
+        io_shapes['outputs'][t.name] = {'logical': logical, 'real': logical, 'padded': logical}
+    scalars['io_shapes'] = io_shapes
+
+
 def register_layer_policy(name: str, policy: LayerPolicy) -> None:
     LAYER_RESOLVE_REGISTRY[name] = policy
 
@@ -1190,6 +1233,18 @@ LAYER_RESOLVE_REGISTRY: Dict[str, LayerPolicy] = {
         resolvers=(
             resolve_numeric,
             resolve_flags,
+        ),
+    ),
+    'Softmax': LayerPolicy(
+        namespaces=('numeric', 'scalars'),
+        requires_numeric=False,
+        op_family='softmax',
+        static_parameter_roles=frozenset(),
+        resolvers=(
+            resolve_numeric,
+            resolve_io_view,
+            resolve_io_route,
+            resolve_softmax_scalars,
         ),
     ),
 }
