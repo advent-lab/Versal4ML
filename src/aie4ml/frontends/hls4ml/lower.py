@@ -244,6 +244,12 @@ class LowerToAieIr(ModelOptimizerPass):
             axis = layer.get_attr('axis')
             meta['softmax_axis'] = int(axis) if axis is not None else -1
 
+        if layer.class_name == 'Concatenate':
+            meta['input_roles'] = ['in1', 'in2']
+            axis = layer.get_attr('axis')
+            meta['concat_axis'] = int(axis) if axis is not None else -1
+            meta['n_inputs'] = 2
+
         if layer.class_name == 'Transpose':
             meta['input_roles'] = ['lhs']
             perm = layer.get_attr('perm')

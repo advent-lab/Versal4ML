@@ -32,6 +32,7 @@ __all__ = [
     'CompactBufferRank',
     'LegalizeFanoutEntries',
     'LegalizeMemtilePortLimits',
+    'MaterializeConcatBuffers',
     'Resolve',
     'PackKernelArtifacts',
     'PlaceKernels',
