@@ -71,8 +71,10 @@ class CollectMemoryEntries(AIEPass):
 
     def transform(self, model_or_ctx) -> bool:
         ctx = get_backend_context(model_or_ctx)
-        planner = _CodegenPlanner(ctx)
+        concat_joins = dict(ctx.ir.physical.plan.get('concat_joins', {}))
+        planner = _CodegenPlanner(ctx, concat_joins=concat_joins)
         state = planner.collect(list(ctx.ir.logical))
+        state['concat_joins'] = concat_joins
         ctx.ir.physical.plan = {'_memory_plan_state': state}
         return True
 
@@ -83,14 +85,15 @@ class MaterializeMemoryPlan(AIEPass):
 
     def transform(self, model_or_ctx) -> bool:
         ctx = get_backend_context(model_or_ctx)
-        planner = _CodegenPlanner(ctx)
         state = ctx.ir.physical.plan['_memory_plan_state']
+        concat_joins = dict(state.get('concat_joins', {}))
+        planner = _CodegenPlanner(ctx, concat_joins=concat_joins)
         ctx.ir.physical.plan = planner.materialize(state)
         return True
 
 
 class _CodegenPlanner:
-    def __init__(self, ctx):
+    def __init__(self, ctx, concat_joins: Optional[Dict[str, Any]] = None):
         self.ctx = ctx
         self.device = ctx.device
 
@@ -100,6 +103,14 @@ class _CodegenPlanner:
         self._next_graph_output_port = 0
         self._max_graph_input_port = -1
         self._buffer_seq: Dict[str, int] = {}
+
+        self._concat_joins: Dict[str, Any] = concat_joins or {}
+        self._concat_output_names = set(self._concat_joins.keys())
+        self._concat_source_names = {
+            w['source_tensor_name']
+            for plan in self._concat_joins.values()
+            for w in plan['writers']
+        }
 
     def build(self, nodes):
         state = self.collect(nodes)
@@ -130,6 +141,9 @@ class _CodegenPlanner:
         for entry in state['entries']:
             self._materialize_entry(entry)
 
+        for output_name, plan in self._concat_joins.items():
+            self._emit_concat_buffer(output_name, plan)
+
         return {
             'buffers': self.buffers,
             'direct_edges': self.direct_edges,
@@ -158,7 +172,7 @@ class _CodegenPlanner:
         seen_outputs: set[str] = set()
         graph_output_names = set(self.ctx.ir.logical.output_tensor_names)
 
-        # inputs — skip parameter tensors
+        # inputs — skip parameter tensors; concat-output tensors are synthesized separately
         for n in nodes:
             inst = self._kernel_inst(n)
             if not inst:
@@ -167,6 +181,8 @@ class _CodegenPlanner:
                 if t.is_parameter:
                     continue
                 tname = t.name
+                if tname in self._concat_output_names:
+                    continue
                 cg = inst.config.ports.inputs[tname].group
                 if tname in producers:
                     p, pg = producers[tname]
@@ -175,13 +191,15 @@ class _CodegenPlanner:
                 else:
                     connections.append(_Connection(None, n, 'graph_input', cg, tname, 'input'))
 
-        # graph outputs
+        # graph outputs — skip concat source tensors (they feed the concat join buffer)
         for n in nodes:
             inst = self._kernel_inst(n)
             if not inst:
                 continue
             for t in getattr(n, 'outputs', []):
                 tname = t.name
+                if tname in self._concat_source_names:
+                    continue
                 if tname not in graph_output_names and tname in seen_outputs:
                     continue
                 pg = inst.config.ports.outputs[tname].group
@@ -418,6 +436,131 @@ class _CodegenPlanner:
                         'dtype': self._graph_output_dtype(entry).to_dict(),
                     }
                 )
+
+        self.buffers.append(buffer)
+
+    # -------------------------------------------------------------------------
+    # Concat join (virtual Concatenate realized as multi-writer shared_buffer)
+    # -------------------------------------------------------------------------
+
+    def _emit_concat_buffer(self, output_name: str, plan: Dict[str, Any]) -> None:
+        nodes_by_name = {n.name: n for n in self.ctx.ir.logical}
+
+        consumer = None
+        for node in self.ctx.ir.logical:
+            if not self._kernel_inst(node):
+                continue
+            if any(t.name == output_name for t in getattr(node, 'inputs', [])):
+                consumer = node
+                break
+        if consumer is None:
+            raise RuntimeError(f'concat output {output_name}: no downstream kernel consumes this tensor.')
+
+        consumer_inst = self._kernel_inst(consumer)
+        consumer_group = consumer_inst.config.ports.inputs[output_name].group
+
+        axis = int(plan['axis'])
+
+        role = input_role(consumer, output_name) or 'lhs'
+        ctype_suffix = 'rhs_t' if role == 'rhs' else 'data_t'
+        ctype = f'typename Cfg{self.layer_indices[consumer.name]}::{ctype_suffix}'
+
+        base = sanitize_identifier(output_name)
+        idx = self._buffer_seq.get(base, 0) + 1
+        self._buffer_seq[base] = idx
+        name = f'buffer_{base}' if idx == 1 else f'buffer_{base}_{idx}'
+
+        # Derive full physical buffer dims from the first writer's staging descriptor.
+        # describe_output_staging with buf_dims=None returns dims in physical (reversed) order.
+        # Expand the concat axis to the total output size to get the full shared buffer dims.
+        first_writer = plan['writers'][0]
+        first_producer = nodes_by_name[first_writer['producer_node_name']]
+        first_inst = self._kernel_inst(first_producer)
+        first_desc = first_inst.variant.describe_output_staging(
+            first_producer, first_inst.config, first_writer['source_tensor_name'], 0, None
+        )
+        io_trait_first = first_producer.traits.get('io_view')
+        if io_trait_first is not None:
+            view0 = io_trait_first.data.get('outputs', {}).get(first_writer['source_tensor_name'], {})
+            buffer_order_first = view0.get('buffer_order', list(reversed(range(len(plan['output_shape'])))))
+        else:
+            buffer_order_first = list(reversed(range(len(plan['output_shape']))))
+        buf_axis_first = buffer_order_first.index(axis)
+        full_physical_dims = list(first_desc['buffer_dimension'])
+        full_physical_dims[buf_axis_first] = int(plan['output_shape'][axis])
+
+        buffer = {
+            'name': name,
+            'dimension': full_physical_dims,
+            'num_buffers': 2,
+            'ctype': ctype,
+            'writers': [],
+            'readers': [],
+            'tensor': output_name,
+        }
+
+        for slot, writer in enumerate(plan['writers']):
+            producer = nodes_by_name[writer['producer_node_name']]
+            producer_inst = self._kernel_inst(producer)
+            if producer_inst is None:
+                raise RuntimeError(
+                    f'concat writer {producer.name} has no kernel instance; '
+                    'virtual concat requires real upstream kernels.'
+                )
+            source_tname = writer['source_tensor_name']
+            producer_group = producer_inst.config.ports.outputs[source_tname].group
+
+            src_desc = producer_inst.variant.describe_output_staging(
+                producer, producer_inst.config, source_tname, 0, None
+            )
+
+            io_trait = producer.traits.get('io_view')
+            if io_trait is not None:
+                view = io_trait.data.get('outputs', {}).get(source_tname, {})
+                buffer_order = view.get('buffer_order', list(reversed(range(len(plan['output_shape'])))))
+            else:
+                buffer_order = list(reversed(range(len(plan['output_shape']))))
+            buf_axis = buffer_order.index(axis)
+
+            desc = dict(src_desc)
+            desc['buffer_dimension'] = list(full_physical_dims)
+            desc['offset'] = list(desc.get('offset', [0] * len(full_physical_dims)))
+            desc['offset'][buf_axis] = int(writer['offset'])
+
+            buffer['writers'].append(
+                {
+                    'source': f'{sanitize_identifier(producer.name)}.{producer_group}[0]',
+                    'source_type': 'op_impl',
+                    'source_endpoint': {
+                        'op_impl': producer.name,
+                        'op_impl_id': sanitize_identifier(producer.name),
+                        'group': producer_group,
+                        'port': 0,
+                    },
+                    'target': f'{name}.in[{slot}]',
+                    'descriptor': desc,
+                    'staging': None,
+                    'dtype': None,
+                }
+            )
+
+        reader_desc = consumer_inst.variant.describe_input_staging(
+            consumer, consumer_inst.config, output_name, 0, full_physical_dims, None
+        )
+        buffer['readers'].append(
+            {
+                'source': f'{name}.out[0]',
+                'target': f'{sanitize_identifier(consumer.name)}.{consumer_group}[0]',
+                'target_type': 'op_impl',
+                'target_endpoint': {
+                    'op_impl': consumer.name,
+                    'op_impl_id': sanitize_identifier(consumer.name),
+                    'group': consumer_group,
+                    'port': 0,
+                },
+                'descriptor': reader_desc,
+            }
+        )
 
         self.buffers.append(buffer)
 

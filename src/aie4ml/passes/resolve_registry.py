@@ -1184,6 +1184,66 @@ def resolve_softmax_scalars(ctx: LayerResolveContext) -> None:
     scalars['io_shapes'] = io_shapes
 
 
+def resolve_concat_scalars(ctx: LayerResolveContext) -> None:
+    """Resolve Concatenate scalars for virtual (kernel-less) MemTile concat.
+
+    Concat is not realized as an AIE kernel. The resolver only computes
+    the per-input offsets along the concat axis and the merged output
+    shape — consumed later by MaterializeConcatBuffers to annotate
+    tensors for the memory planner.
+    """
+    scalars = ctx.attributes.scalars
+
+    inputs = [t for t in ctx.node.inputs if not t.is_parameter]
+    if len(inputs) < 2:
+        raise RuntimeError(f'{ctx.layer_name}: concatenate requires >=2 inputs, got {len(inputs)}.')
+    if len(ctx.node.outputs) != 1:
+        raise RuntimeError(f'{ctx.layer_name}: concatenate requires exactly one output.')
+
+    rank = len(inputs[0].shape)
+    axis = int(ctx.node.metadata.get('concat_axis', -1))
+    if axis < 0:
+        axis = rank + axis
+    if axis < 0 or axis >= rank:
+        raise ValueError(f'{ctx.layer_name}: concat_axis {axis} out of range for rank {rank}.')
+
+    per_input_dims: List[int] = []
+    offsets: List[int] = []
+    running = 0
+    for t in inputs:
+        shape = [int(x) for x in t.shape]
+        if len(shape) != rank:
+            raise ValueError(
+                f'{ctx.layer_name}: concatenate inputs must share rank; got rank {len(shape)} vs {rank}.'
+            )
+        for d, (a, b) in enumerate(zip(shape, inputs[0].shape)):
+            if d == axis:
+                continue
+            if int(a) != int(b):
+                raise ValueError(
+                    f'{ctx.layer_name}: non-concat dim {d} mismatch across inputs ({a} vs {b}).'
+                )
+        per_input_dims.append(shape[axis])
+        offsets.append(running)
+        running += shape[axis]
+
+    scalars['concat_axis'] = axis
+    scalars['concat_dims'] = per_input_dims
+    scalars['concat_offsets'] = offsets
+    scalars['output_dim'] = running
+    scalars['n_inputs'] = len(inputs)
+    scalars['batch_size'] = int(inputs[0].shape[0])
+
+    io_shapes: Dict[str, Any] = {'inputs': {}, 'outputs': {}}
+    for t in inputs:
+        logical = [int(x) for x in t.shape]
+        io_shapes['inputs'][t.name] = {'logical': logical, 'real': logical, 'padded': logical}
+    out = ctx.node.outputs[0]
+    out_logical = [int(x) for x in out.shape]
+    io_shapes['outputs'][out.name] = {'logical': out_logical, 'real': out_logical, 'padded': out_logical}
+    scalars['io_shapes'] = io_shapes
+
+
 def register_layer_policy(name: str, policy: LayerPolicy) -> None:
     LAYER_RESOLVE_REGISTRY[name] = policy
 
@@ -1245,6 +1305,17 @@ LAYER_RESOLVE_REGISTRY: Dict[str, LayerPolicy] = {
             resolve_io_view,
             resolve_io_route,
             resolve_softmax_scalars,
+        ),
+    ),
+    'Concatenate': LayerPolicy(
+        namespaces=('scalars',),
+        requires_numeric=False,
+        op_family=None,
+        static_parameter_roles=frozenset(),
+        resolvers=(
+            resolve_io_view,
+            resolve_io_route,
+            resolve_concat_scalars,
         ),
     ),
 }

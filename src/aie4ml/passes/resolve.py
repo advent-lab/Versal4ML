@@ -104,6 +104,15 @@ class Resolve(AIEPass):
                 continue
 
             resolved = resolve_aie_attributes(ctx, node)
+
+            # Virtual ops: resolved but never instantiated on an AIE tile.
+            # Their scalars are consumed by a later pass (e.g. MaterializeConcatBuffers)
+            # to annotate tensors for the memory planner.
+            if node.metadata['layer_class'] == 'Concatenate':
+                node.metadata['concat_resolved'] = dict(resolved.scalars)
+                visited.add(node.name)
+                continue
+
             selection_ctx = OpImplSelectionContext(
                 node=node,
                 attributes=resolved,

@@ -2,6 +2,7 @@
 
 from .base import AIEPass, run_aie_passes
 from .compact_buffer_rank import CompactBufferRank
+from .concat_materialize import MaterializeConcatBuffers
 from .fanout_legalize import LegalizeFanoutEntries
 from .fold_apply_alpha import FoldApplyAlpha
 from .fold_transpose import FoldTransposeViews
@@ -24,6 +25,7 @@ __all__ = [
     'CompactBufferRank',
     'LegalizeFanoutEntries',
     'LegalizeMemtilePortLimits',
+    'MaterializeConcatBuffers',
     'Resolve',
     'PackKernelArtifacts',
     'PlaceKernels',
