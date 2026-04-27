@@ -212,27 +212,39 @@ def _write_physical_section(out: IO, ctx) -> None:
         for node_name, loc in physical.placements.items():
             out.write(f'  {node_name:<24s} col={loc.get("col")}  row={loc.get("row")}\n')
 
-    # Memory plan state
+    # Memory plan state (intermediate — present between CollectMemoryEntries and MaterializeMemoryPlan)
     plan = physical.plan
-    entries = plan.get('_memory_plan_state', {})
-    if hasattr(entries, '__iter__') and not isinstance(entries, dict):
-        # entries is a state object — try its .entries attribute
-        pass
-
     state = plan.get('_memory_plan_state')
-    if state is not None and hasattr(state, 'entries'):
-        out.write('\nMemory entries:\n')
-        for entry in state.entries:
-            _write_memory_entry(out, entry)
+    if isinstance(state, dict):
+        entries = state.get('entries', [])
+        if entries:
+            out.write('\nMemory entries:\n')
+            for entry in entries:
+                _write_memory_entry(out, entry)
 
-    # Buffers
+    # Buffers (final — present after MaterializeMemoryPlan)
     buffers = plan.get('buffers')
     if isinstance(buffers, list) and buffers:
         out.write('\nBuffers:\n')
         for buf in buffers:
             if isinstance(buf, dict):
-                out.write(f'  {buf.get("tensor", "?")}  size={buf.get("size_bytes", "?")}  '
-                          f'addr={buf.get("address", "?")}\n')
+                dim = buf.get('dimension', '?')
+                ctype = buf.get('ctype', '?')
+                n_writers = len(buf.get('writers', []))
+                n_readers = len(buf.get('readers', []))
+                tensor = buf.get('tensor', '?')
+                out.write(f'  {tensor:<28s} dim={dim}  ctype={ctype}  '
+                          f'writers={n_writers}  readers={n_readers}\n')
+                for w in buf.get('writers', []):
+                    src = w.get('source', '?')
+                    tgt = w.get('target', '?')
+                    desc = w.get('descriptor', {})
+                    offset = desc.get('offset', '?')
+                    out.write(f'    write: {src} -> {tgt}  offset={offset}\n')
+                for r in buf.get('readers', []):
+                    src = r.get('source', '?')
+                    tgt = r.get('target', '?')
+                    out.write(f'    read:  {src} -> {tgt}\n')
             else:
                 out.write(f'  {buf}\n')
 
