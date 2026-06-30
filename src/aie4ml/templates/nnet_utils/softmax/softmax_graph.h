@@ -1,57 +1,61 @@
-// Copyright 2026 Advent Lab 
+// Copyright 2025 D. Danopoulos, aie4ml
+// SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+
 #include <adf.h>
 #include "softmax.h"
 #include "parameters.h"
 
 using namespace adf;
 
-template<typename ConfigT>
-class softmax_graph : public graph {
+template <typename ConfigT>
+class softmax_hccs_graph : public graph {
 public:
-  static constexpr int      N_ELEMENTS = ConfigT::N_ELEMENTS;
-  static constexpr unsigned CAS_NUM    = ConfigT::CAS_NUM;
-  static constexpr unsigned CAS_LENGTH = ConfigT::CAS_LENGTH;
+    static constexpr int CAS_NUM = ConfigT::CAS_NUM;
+    static constexpr int ROWS    = ConfigT::ROWS;
+    static constexpr int COLS    = ConfigT::COLS;
 
-  using in_t  = typename ConfigT::data_t;
-  using out_t = typename ConfigT::result_t;
+    input_port  in1[CAS_NUM];
+    output_port out1[CAS_NUM];
 
-  // Port arrays sized by CAS_LENGTH / CAS_NUM (both 1 for single-tile softmax).
-  // Array form matches the interface expected by top_graph.h.jinja.
-  input_port  in1[CAS_LENGTH];
-  output_port out1[CAS_NUM];
-  kernel kk;
+    kernel kk[CAS_NUM];
 
-  void place_graph(int COL_START, int ROW_START)
-  {
-    adf::location<adf::kernel>(kk) = adf::tile(COL_START, ROW_START);
+    void place_graph(int COL_START, int ROW_START)
+    {
+        for (int row = 0; row < CAS_NUM; ++row) {
+            const int tileRow = ROW_START + row;
+            const int tileCol = COL_START;
 
-    // Input buffer: ping-pong in the left-neighbour memory column.
-    adf::location<adf::buffer>(kk.in[0]) = {
-      adf::bank(COL_START - 1, ROW_START, 0),
-      adf::bank(COL_START - 1, ROW_START, 2)
-    };
+            adf::location<adf::kernel>(kk[row]) = adf::tile(tileCol, tileRow);
 
-    // Output buffer: ping-pong in the tile's own memory.
-    adf::location<adf::buffer>(kk.out[0]) = {
-      adf::bank(COL_START, ROW_START, 0),
-      adf::bank(COL_START, ROW_START, 2)
-    };
+            adf::location<adf::buffer>(kk[row].in[0]) = {
+                adf::bank(tileCol - 1, tileRow, 0),
+                adf::bank(tileCol - 1, tileRow, 3)
+            };
+            adf::location<adf::stack>(kk[row]) = adf::bank(tileCol - 1, tileRow, 1);
 
-    adf::location<adf::stack>(kk) = adf::bank(COL_START, ROW_START, 1);
-  }
+            adf::location<adf::buffer>(kk[row].out[0]) = {
+                adf::bank(tileCol, tileRow, 0),
+                adf::bank(tileCol, tileRow, 3)
+            };
+        }
+    }
 
-  softmax_graph()
-  {
-    kk = kernel::create_object<softmax_kernel<ConfigT>>();
-    source(kk)          = "softmax.cpp";
-    runtime<ratio>(kk)  = 1.0;
+    softmax_hccs_graph()
+    {
+        for (int i = 0; i < CAS_NUM; ++i) {
+            kk[i] = kernel::create_object<softmax_i8<ConfigT>>(
+                ConfigT::B[i],
+                ConfigT::S[i],
+                ConfigT::Dmax[i]);
+            source(kk[i])         = "softmax.cpp";
+            runtime<ratio>(kk[i]) = 1.0;
 
-    connect<>(in1[0], kk.in[0]);
-    dimensions(kk.in[0]) = {N_ELEMENTS};
-
-    connect<>(kk.out[0], out1[0]);
-    dimensions(kk.out[0]) = {N_ELEMENTS};
-  }
+            connect<>(in1[i], kk[i].in[0]);
+            dimensions(kk[i].in[0])  = {ROWS * COLS};
+            dimensions(kk[i].out[0]) = {ROWS * COLS};
+            connect<>(kk[i].out[0], out1[i]);
+        }
+    }
 };

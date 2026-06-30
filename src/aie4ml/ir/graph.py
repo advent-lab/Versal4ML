@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..aie_types import AIEDataType, PrecisionIntent
+from ..aie_types import PrecisionIntent
 
 if TYPE_CHECKING:  # pragma: no cover - runtime circular import guard
     from ..op_impls import OpImplVariant
@@ -33,57 +33,12 @@ class TensorVar:
         return self.data is not None
 
 
-@dataclass
-class ResolvedAttributes:
-    """Bundle of fully resolved attributes consumed by downstream passes."""
-
-    tiling: Dict[str, int] = field(default_factory=dict)
-    slices: Dict[str, int] = field(default_factory=dict)
-    numeric: Dict[str, AIEDataType] = field(default_factory=dict)
-    parallelism: Dict[str, int] = field(default_factory=dict)
-    pack: Dict[str, Any] = field(default_factory=dict)
-    flags: Dict[str, Any] = field(default_factory=dict)
-    scalars: Dict[str, Any] = field(default_factory=dict)
-    io_route: Dict[str, Any] = field(default_factory=dict)
-    ports: Dict[str, Dict[Tuple[str, int], List[Dict[str, Any]]]] = field(
-        default_factory=lambda: {'inputs': {}, 'outputs': {}}
-    )
-
-    def copy(self) -> 'ResolvedAttributes':
-        return ResolvedAttributes(
-            tiling=dict(self.tiling),
-            slices=dict(self.slices),
-            numeric=dict(self.numeric),
-            parallelism=dict(self.parallelism),
-            pack=dict(self.pack),
-            flags=dict(self.flags),
-            scalars=dict(self.scalars),
-            io_route={k: _deep_copy(v) for k, v in self.io_route.items()},
-            ports=_copy_ports(self.ports),
-        )
-
-    def ensure_keys(self, keys: Iterable[str], namespace: str) -> None:
-        for key in keys:
-            if key not in self.__dict__ or self.__dict__[key] in (None, {}):
-                raise RuntimeError(f'Missing required {namespace} attribute "{key}" for resolved IR node.')
-
-
 def _deep_copy(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: _deep_copy(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_deep_copy(v) for v in value]
     return value
-
-
-def _copy_ports(
-    ports: Dict[str, Dict[Tuple[str, int], List[Dict[str, Any]]]],
-) -> Dict[str, Dict[Tuple[str, int], List[Dict[str, Any]]]]:
-    copied: Dict[str, Dict[Tuple[str, int], List[Dict[str, Any]]]] = {'inputs': {}, 'outputs': {}}
-    for direction in ('inputs', 'outputs'):
-        for key, desc_list in ports.get(direction, {}).items():
-            copied[direction][key] = [_deep_copy(desc) for desc in desc_list]
-    return copied
 
 
 @dataclass
@@ -111,6 +66,8 @@ class OpNode:
     traits: Dict[str, TraitInstance] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
     directives: Dict[str, Any] = field(default_factory=dict)
+    roles: Dict[str, str] = field(default_factory=dict)
+    is_placeholder: bool = False
 
     def add_trait(self, trait: TraitInstance) -> None:
         self.traits[trait.name] = trait
@@ -119,18 +76,23 @@ class OpNode:
         return self.traits.get(name, TraitInstance(name)).data
 
 
+def set_input_roles(node: OpNode, tensors: Sequence[TensorVar], role_names: Sequence[str]) -> None:
+    if len(tensors) != len(role_names):
+        raise ValueError(f'{node.name}: set_input_roles got {len(tensors)} tensors but {len(role_names)} role names.')
+    node.roles = {tensor.name: str(role) for tensor, role in zip(tensors, role_names)}
+
+
 def input_role_map(node: OpNode) -> Dict[str, str]:
-    roles = list(node.metadata.get('input_roles') or [])
-    return {tensor.name: str(roles[index]) for index, tensor in enumerate(node.inputs) if index < len(roles)}
+    return dict(node.roles)
 
 
-def input_role(node: OpNode, tensor_name: str) -> str:
-    return input_role_map(node).get(tensor_name, '')
+def input_role(node: OpNode, tensor_name: str) -> Optional[str]:
+    return node.roles.get(tensor_name)
 
 
 def input_tensor_for_role(node: OpNode, role: str) -> TensorVar:
     for tensor in node.inputs:
-        if input_role(node, tensor.name) == role:
+        if node.roles.get(tensor.name) == role:
             return tensor
     raise ValueError(f'{node.name}: missing {role} tensor.')
 
@@ -252,6 +214,42 @@ class LogicalIR:
             raise ValueError('LogicalIR.graph_outputs requires explicit output_tensor_names.')
         return [self.tensors[name] for name in self.output_tensor_names]
 
+    def verify(self) -> None:
+        """Assert structural invariants."""
+        self._verify_unique_node_names()
+        self._verify_topological_order()
+        self._verify_tensor_producers()
+
+    def _verify_unique_node_names(self) -> None:
+        seen: set = set()
+        for node in self.nodes:
+            if node.name in seen:
+                raise RuntimeError(f'LogicalIR has duplicate node name {node.name!r}.')
+            seen.add(node.name)
+
+    def _verify_topological_order(self) -> None:
+        seen: set = set()
+        for node in self.nodes:
+            for tensor in node.inputs:
+                if tensor.producer is not None and tensor.producer.name not in seen:
+                    raise RuntimeError(
+                        f'LogicalIR is not in topological order: {node.name!r} consumes {tensor.name!r} '
+                        f'whose producer {tensor.producer.name!r} has not yet been visited.'
+                    )
+            seen.add(node.name)
+
+    def _verify_tensor_producers(self) -> None:
+        graph_input_names = set(self.input_tensor_names)
+        for node in self.nodes:
+            for tensor in node.inputs:
+                if tensor.is_parameter:
+                    continue
+                if tensor.producer is None and tensor.name not in graph_input_names:
+                    raise RuntimeError(
+                        f'{node.name}: activation input {tensor.name!r} has no producer '
+                        'and is not a declared graph input.'
+                    )
+
     def __iter__(self):
         return iter(self.nodes)
 
@@ -259,13 +257,37 @@ class LogicalIR:
         return len(self.nodes)
 
 
+STAGING_CONTRACTS: frozenset = frozenset({'outer', 'inner'})
+"""Compiler-wide vocabulary of valid 2D execution partition-axis contracts."""
+
+ROUTE_MODES: frozenset = frozenset({'direct', 'memtile', 'plio', 'auto'})
+"""Compiler-wide vocabulary of valid IO route modes."""
+
+
+@dataclass(frozen=True)
+class TensorContract:
+    """Resolved execution contract for a single tensor edge.
+
+    Used by downstream resolvers to inherit compatible partitioning and staging.
+    """
+
+    contract: str  # 'outer' | 'inner'
+    port_staging: Tuple[Dict[str, Any], ...]
+
+
 @dataclass
-class OpImplInstance:
-    """Materialized implementation selection for a logical node."""
+class ExecutionEntry:
+    """Materialized execution selection for a logical node."""
 
     node: OpNode
     variant: 'OpImplVariant'
+    ports: Any
+    io_route: Dict[str, Any]
+    io_views: Dict[str, Any]
     config: Any
+    graph_header: str
+    graph_name: str
+    param_template: str
     artifacts: Dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -277,27 +299,48 @@ class OpImplInstance:
         return self.node.op_type
 
 
+OpImplInstance = ExecutionEntry
+
+
 @dataclass
 class ExecutionIR:
     """Container for selected implementation instances derived from logical nodes."""
 
-    instances: Dict[str, OpImplInstance] = field(default_factory=dict)
+    instances: Dict[str, ExecutionEntry] = field(default_factory=dict)
+    tensor_contracts: Dict[str, TensorContract] = field(default_factory=dict)
 
     def register(
         self,
         node: OpNode,
         variant: 'OpImplVariant',
+        ports: Any,
+        io_route: Dict[str, Any],
+        io_views: Dict[str, Any],
         config: Any,
-    ) -> OpImplInstance:
-        inst = OpImplInstance(node=node, variant=variant, config=config)
+        graph_header: str,
+        graph_name: str,
+        param_template: str,
+    ) -> ExecutionEntry:
+        inst = ExecutionEntry(
+            node=node,
+            variant=variant,
+            ports=ports,
+            io_route=io_route,
+            io_views=io_views,
+            config=config,
+            graph_header=graph_header,
+            graph_name=graph_name,
+            param_template=param_template,
+        )
         self.instances[node.name] = inst
         return inst
 
-    def get(self, name: str) -> Optional[OpImplInstance]:
+    def get(self, name: str) -> Optional[ExecutionEntry]:
         return self.instances.get(name)
 
     def clear(self) -> None:
         self.instances.clear()
+        self.tensor_contracts.clear()
 
     def prune(self, active_names: Iterable[str]) -> bool:
         keep = set(active_names)

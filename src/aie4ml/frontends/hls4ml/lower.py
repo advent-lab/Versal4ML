@@ -18,10 +18,11 @@ from ...ir import (
     OpNode,
     TensorVar,
     ensure_backend_context,
+    set_input_roles,
 )
 from ...ir.context import AIEBackendContext, DeviceSpec, ProjectConfig
 from ...passes.utils import is_pointwise_dense
-from ..common import attach_quant_role_bindings, register_default_traits
+from ..common import register_default_traits
 from .utils import _create_weight_tensors, _get_post_activation_precision, _precision_of, extract_layer_directives
 
 
@@ -84,12 +85,33 @@ class LowerToAieIr(ModelOptimizerPass):
                 op_type=self._map_op_type(layer),
                 dialect=ctx.device.dialect,
             )
+            if layer.class_name.lower() == 'input':
+                node.is_placeholder = True
             self._collect_metadata(layer, node)
             node.directives.update(extract_layer_directives(layer, model))
 
             if node.op_type == 'dense':
                 weight_tv, bias_tv = _create_weight_tensors(layer, graph)
                 param_tensors[layer.name] = (weight_tv, bias_tv)
+
+            if node.op_type == 'layer_norm':
+                for weight_name, role in (('scale', 'gamma'), ('bias', 'beta')):
+                    wvar = layer.weights.get(weight_name)
+                    if wvar is None:
+                        raise RuntimeError(f'{layer.name}: LayerNormalization missing {weight_name!r} weight.')
+                    intent = _precision_of(wvar)
+                    tv = TensorVar(
+                        name=f'{layer.name}_{role}',
+                        shape=np.asarray(wvar.data).shape,
+                        precision=intent,
+                        data=wvar.data,
+                    )
+                    graph.add_tensor(tv)
+                    if weight_name == 'scale':
+                        gamma_tv = tv
+                    else:
+                        beta_tv = tv
+                param_tensors[layer.name] = (gamma_tv, beta_tv)
 
             var = model.output_vars[layer.name]
             tv = graph.tensors[var.name]
@@ -119,6 +141,10 @@ class LowerToAieIr(ModelOptimizerPass):
                 node.inputs.append(weight_tv)
                 if bias_tv is not None:
                     node.inputs.append(bias_tv)
+
+            role_names = list(node.metadata.get('input_roles') or [])
+            if role_names:
+                set_input_roles(node, node.inputs, role_names)
 
         for out_var in model.get_output_variables():
             graph.mark_graph_output(out_var.name)
@@ -150,6 +176,12 @@ class LowerToAieIr(ModelOptimizerPass):
             scale = layer.get_attr('scale_data')
             if scale is not None:
                 meta['scale'] = np.asarray(scale, dtype=np.float64).flatten().tolist()
+
+        if layer.class_name == 'LayerNormalization':
+            meta['input_roles'] = ['lhs', 'gamma', 'beta']
+            epsilon = layer.get_attr('epsilon')
+            if epsilon is not None:
+                meta['epsilon'] = float(epsilon)
 
         if layer.class_name == 'Activation':
             meta['input_roles'] = ['lhs']
@@ -202,7 +234,6 @@ class LowerToAieIr(ModelOptimizerPass):
             meta['source_class'] = layer.class_name
             meta['layer_class'] = 'Dense'
         meta['source_layer'] = layer.name
-        attach_quant_role_bindings(meta)
 
         if meta:
             node.metadata.update(meta)
@@ -247,8 +278,8 @@ class LowerToAieIr(ModelOptimizerPass):
             return 'matmul'
         if layer.class_name == 'Transpose':
             return 'transpose'
-        if layer.class_name == 'Softmax':
-            return 'softmax'
+        if layer.class_name == 'LayerNormalization':
+            return 'layer_norm'
         return layer.class_name.lower()
 
     def _normalize_transpose_perm(self, node: OpNode, output_shape) -> None:

@@ -58,16 +58,16 @@ def normalize_directives(name: str, raw: Any) -> Dict[str, Any]:
         if placement:
             directives['placement'] = placement
 
-    if 'tiling' in raw:
-        tiling_cfg = raw['tiling']
+    if 'microtiling' in raw:
+        tiling_cfg = raw['microtiling']
         if not isinstance(tiling_cfg, dict):
             raise TypeError(f'{name}: tiling override must be a dict.')
         tiling: Dict[str, int] = {}
-        for key in ('tile_m', 'tile_k', 'tile_n'):
+        for key in ('microtile_m', 'microtile_k', 'microtile_n'):
             if key in tiling_cfg:
                 tiling[key] = int(tiling_cfg[key])
         if tiling:
-            directives['tiling'] = tiling
+            directives['microtiling'] = tiling
 
     if 'parallelism' in raw:
         parallel_cfg = raw['parallelism']
@@ -85,6 +85,15 @@ def normalize_directives(name: str, raw: Any) -> Dict[str, Any]:
         if not isinstance(io_route, dict):
             raise TypeError(f'{name}: io_route override must be a dict.')
         directives['io_route'] = dict(io_route)
+
+    if 'approximation' in raw:
+        directives['approximation'] = str(raw['approximation'])
+
+    if 'hccs' in raw:
+        hccs_cfg = raw['hccs']
+        if not isinstance(hccs_cfg, dict):
+            raise TypeError(f'{name}: hccs override must be a dict.')
+        directives['hccs'] = dict(hccs_cfg)
 
     return directives
 
@@ -129,6 +138,30 @@ def create_context(config: Dict[str, Any], output_dir, project_name: str, stamp,
     )
     resolved_aie_config = dict(merged)
     resolved_aie_config['Part'] = str(part_name)
+
+    # Validate + default the hardware-emission knobs
+    target = str(resolved_aie_config.get('Target', 'aie')).lower()
+    if target not in ('aie', 'hardware'):
+        raise ValueError(f"AIEConfig.Target must be 'aie' or 'hardware', got {resolved_aie_config.get('Target')!r}.")
+    resolved_aie_config['Target'] = target
+
+    pl_memory = str(resolved_aie_config.get('PLMemory', 'uram')).lower()
+    if pl_memory not in ('uram', 'bram'):
+        raise ValueError(f"AIEConfig.PLMemory must be 'uram' or 'bram', got {resolved_aie_config.get('PLMemory')!r}.")
+    resolved_aie_config['PLMemory'] = pl_memory
+
+    # PL cycle-timer instrumentation (tick_gen + cycles_* regs). Default OFF
+    resolved_aie_config['EnablePLTiming'] = bool(resolved_aie_config.get('EnablePLTiming', False))
+
+    _pl_data_mover_modes = ('benchmark', 'memory_stream', 'external_stream')
+    pl_data_mover_mode = str(resolved_aie_config.get('PLDataMoverMode', 'benchmark')).lower()
+    if pl_data_mover_mode not in _pl_data_mover_modes:
+        raise ValueError(
+            f'AIEConfig.PLDataMoverMode must be one of {_pl_data_mover_modes}, got {pl_data_mover_mode!r}.'
+        )
+    resolved_aie_config['PLDataMoverMode'] = pl_data_mover_mode
+
+
     ctx = AIEBackendContext(
         device=device,
         policies=policies,
@@ -143,15 +176,15 @@ def initializer_map(graph, numpy_helper) -> Dict[str, np.ndarray]:
     return {init.name: np.asarray(numpy_helper.to_array(init)) for init in graph.initializer}
 
 
-def input_maps(graph, helper, initializer_names) -> Tuple[Dict[str, Tuple[int, ...]], Dict[str, np.dtype]]:
+def input_maps(graph, initializer_names) -> Tuple[Dict[str, Tuple[int, ...]], Dict[str, int]]:
     shapes: Dict[str, Tuple[int, ...]] = {}
-    dtypes: Dict[str, np.dtype] = {}
+    elem_types: Dict[str, int] = {}
     for value_info in graph.input:
         if value_info.name in initializer_names:
             continue
         shapes[value_info.name] = shape_from_value_info(value_info)
-        dtypes[value_info.name] = np.dtype(helper.tensor_dtype_to_np_dtype(value_info.type.tensor_type.elem_type))
-    return shapes, dtypes
+        elem_types[value_info.name] = value_info.type.tensor_type.elem_type
+    return shapes, elem_types
 
 
 def scalar_tensor(initializers: Dict[str, np.ndarray], name: str, node_name: str) -> np.ndarray:
@@ -210,8 +243,10 @@ def intent_from_initializer(data: np.ndarray, node_name: str):
         return FloatIntent(width=32, format=FloatFormat.FP32)
     if str(dtype) == 'bfloat16':
         return FloatIntent(width=16, format=FloatFormat.BF16)
+    if str(dtype) == 'float8_e4m3fn':
+        return FloatIntent(width=8, format=FloatFormat.FP8_E4M3)
     raise ValueError(
-        f'{node_name}: direct initializer inputs must be float32/bfloat16, '
+        f'{node_name}: direct initializer inputs must be float32/bfloat16/fp8_e4m3, '
         f'or quantized via DequantizeLinear; got {dtype}.'
     )
 
