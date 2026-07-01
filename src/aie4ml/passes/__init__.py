@@ -3,7 +3,6 @@
 from .base import AIEPass, run_aie_passes
 from .compact_buffer_rank import CompactBufferRank
 from .concat_materialize import MaterializeConcatBuffers
-from .fanout_legalize import LegalizeFanoutEntries
 from .fold_apply_alpha import FoldApplyAlpha
 from .fold_output_scale import FoldOutputScale
 from .fold_views import FoldViewOps

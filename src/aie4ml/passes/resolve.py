@@ -69,28 +69,6 @@ class Resolve(AIEPass):
             variant.validate_config(node, config, ctx.device)
             ports = variant.build_ports(node, config)
 
-            resolved = resolve_aie_attributes(ctx, node)
-
-            # Virtual ops: resolved but never instantiated on an AIE tile.
-            # Their scalars are consumed by a later pass (e.g. MaterializeConcatBuffers)
-            # to annotate tensors for the memory planner.
-            if node.metadata['layer_class'] == 'Concatenate':
-                node.metadata['concat_resolved'] = dict(resolved.scalars)
-                visited.add(node.name)
-                continue
-
-            selection_ctx = OpImplSelectionContext(
-                node=node,
-                attributes=resolved,
-                device_generation=ctx.device.generation,
-                metadata=dict(node.metadata),
-            )
-            variant = self._registry.select(selection_ctx)
-            if variant is None:
-                raise RuntimeError(f'{node.name}: no implementation variant satisfies resolved attributes.')
-
-            kernel_cfg = variant.build_config(selection_ctx)
-            variant.validate_config(selection_ctx, kernel_cfg)
             inst = ctx.ir.execution.get(node.name)
             if inst is not None and _same_execution_entry(inst, variant, ports, config):
                 _propagate_contracts(ctx, node, inst, inst.config)
