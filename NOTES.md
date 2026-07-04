@@ -58,8 +58,9 @@ To build the projection layer a `Linear` layer or a `Conv2d` layer is used. (The
 
 ## TODO:
     -[x] Take flattened patches as input
-    -[ ] Implement the DeiT-Tiny model using QKeras
-    -[ ] Compile the model on the hardware
+    -[x] Implement the ViT-Tiny model using QKeras
+    -[x] Compile the model on the hardware
     -[ ] Compare the output
 
 ## NOTE:
+    - No class token and positional embedding as the goal is purely hardware-shape testing

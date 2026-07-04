@@ -3,7 +3,7 @@ import numpy as np
 import tensorflow as tf
 from tensorflow.keras.models import Model
 from tensorflow.keras.layers import (
-    Input, Layer, Add, Softmax, LayerNormalization, Reshape, Permute,
+    Add, Softmax, LayerNormalization, Reshape, Permute,
 )
 from tensorflow.keras.optimizers import Adam
 from tensorflow.keras.initializers import RandomNormal
@@ -12,6 +12,12 @@ from qkeras import QDense, QActivation, quantized_bits, quantized_relu
 
 import hls4ml
 from keras.utils import plot_model
+
+# Custom ViT layers (QMatMul / TakeClassToken) + their hls4ml/AIE registration.
+# The AIE backend keeps this multi-head-attention architecture intact and lowers
+# the batched 4-D QMatMul into per-head rank-2 matmul instances automatically.
+from aie_vit_ext import QMatMul, TakeClassToken, register_aie_vit_extensions
+register_aie_vit_extensions()
 
 # %%
 np.random.seed(42)
@@ -45,29 +51,7 @@ SQ = quantized_relu(8, 0)            # softmax outputs: unsigned [0, 1), full 8-
 SCQ = quantized_bits(8, 4)           # attention scores / logits, [-16, 16) — calibrate on real data
 
 # %%
-class QMatMul(Layer):
-    """Batched matmul of two token tensors, with an optional 1/sqrt(d) scale.
-
-    Maps to the AIE4ML matmul op. Inputs are a list [a, b] shaped
-    (batch, heads, N, d). `transpose_b` gives the Q·Kᵀ score matrix.
-    """
-
-    def __init__(self, transpose_b=False, scale=1.0, **kwargs):
-        super().__init__(**kwargs)
-        self.transpose_b = transpose_b
-        self.scale = float(scale)
-
-    def call(self, inputs):
-        a, b = inputs
-        out = tf.matmul(a, b, transpose_b=self.transpose_b)
-        if self.scale != 1.0:
-            out = out * self.scale
-        return out
-
-    def get_config(self):
-        cfg = super().get_config()
-        cfg.update({"transpose_b": self.transpose_b, "scale": self.scale})
-        return cfg
+# QMatMul is imported from aie_vit_ext (registered with hls4ml + the AIE backend).
 
 # %%
 def mlp_block(x, dim, hidden, prefix):
@@ -123,29 +107,20 @@ def encoder_block(x, dim, heads, mlp_hidden, idx):
     p = f"enc{idx}"
 
     # Norm → MHA → residual add
-    h = LayerNormalization(epsilon=1e-6, name=f"{p}_ln1")(x)
+    h = LayerNormalization(epsilon=2**-10, name=f"{p}_ln1")(x)
     h = multi_head_attention(h, dim, heads, prefix=f"{p}_attn")
     x = Add(name=f"{p}_res1")([x, h]) # Residual
 
     # Norm → MLP → residual add
-    h = LayerNormalization(epsilon=1e-6, name=f"{p}_ln2")(x)
+    h = LayerNormalization(epsilon=2**-10, name=f"{p}_ln2")(x)
     h = mlp_block(h, dim, mlp_hidden, prefix=f"{p}_mlp")
     x = Add(name=f"{p}_res2")([x, h]) # Residual
     return x
 
 # %%
-class TakeClassToken(Layer):
-    """Slice out token 0 for the classification head.
-
-    The model consumes *pre-embedded* tokens, so the learnable [class] token
-    and positional embeddings are expected to be applied by host-side
-    preprocessing before the sequence reaches this graph. Token 0 must be
-    the class token. (A learnable CLS token would need a Concatenate here,
-    which the AIE4ML backend currently can't map.)
-    """
-
-    def call(self, x):
-        return x[:, 0]
+# TakeClassToken is imported from aie_vit_ext. The model consumes *pre-embedded*
+# tokens (host-side [class] token + positional embeddings), token 0 = class token.
+# The AIE backend lowers it to a single-token slice op.
 
 # %%
 def build_vit_tiny(
@@ -170,11 +145,22 @@ def build_vit_tiny(
     for i in range(depth):
         x = encoder_block(x, embed_dim, heads, mlp_hidden, idx=i)
 
-    # Classification head: LayerNorm → take [class] token → Dense
-    x = LayerNormalization(epsilon=1e-6, name="head_ln")(x)
-    x = TakeClassToken(name="cls_slice")(x)                      # (b, D)
-    x = QDense(num_classes, name="head",
-               kernel_quantizer=KQ, bias_quantizer=BQ)(x)
+    # Classification head: LayerNorm → per-token Dense (host slices [class] token).
+    # TakeClassToken is intentionally NOT applied on-device: a single-token slice is
+    # always a sub-tile of a cascade core's output, so slicing token 0 off the
+    # token-parallel head LayerNorm strands the other cascade cores' output ports
+    # (aiecompiler 77-941). Instead the head Dense runs over the full sequence,
+    # producing (b, seq_len, C); the host takes token 0's logits.
+    #
+    # C is padded up to the 128-bit PLIO word (16 int8) so the graph-output feature
+    # dim is 32-bit word-addressable — a raw width of 10 (10 bytes) fails the DMA
+    # alignment gate (aiecompiler 77-5694). The host slices the real `num_classes`
+    # back out of the padded logits (see the inference block).
+    PLIO_ALIGN = 16    # int8 elements per 128-bit PLIO word
+    padded_classes = -(-num_classes // PLIO_ALIGN) * PLIO_ALIGN
+    x = LayerNormalization(epsilon=2**-10, name="head_ln")(x)
+    x = QDense(padded_classes, name="head",
+               kernel_quantizer=KQ, bias_quantizer=BQ)(x)        # (b, seq_len, C_pad)
     out = QActivation(SCQ, name="output_quant")(x)
 
     return Model(inp, out, name="vit_tiny")
@@ -182,10 +168,16 @@ def build_vit_tiny(
 # %%
 # Reduced config for AIE simulation.
 # Full ViT-Tiny reference: SEQ_LEN=197 (224/16 → 14×14 patches + CLS), NUM_ENCODERS=12.
+# NOTE: EMBED_DIM is 128 (a power of two) instead of ViT-Tiny's 192, because the
+# integer LayerNorm kernel requires a power-of-two feature dimension. With 2 heads
+# this keeps head_dim=64 (so the 1/sqrt(head_dim)=1/8 attention scale stays a power
+# of two, which the fused matmul output-scale needs). Also keep SEQ_LEN a multiple
+# of 32 (the softmax vector width).
 SEQ_LEN = 128
-EMBED_DIM = 192
-NUM_HEADS = 3                      # head_dim = EMBED_DIM // NUM_HEADS = 64
+EMBED_DIM = 128                    # power of two (LayerNorm kernel constraint)
+NUM_HEADS = 2                      # head_dim = EMBED_DIM // NUM_HEADS = 64
 BATCH = 1
+ITERS = 4
 NUM_CLASSES = 10
 NUM_ENCODERS = 1
 
@@ -220,7 +212,10 @@ model.save(PROJECT_NAME + ".h5")
 # a float32 tensor of shape (BATCH, SEQ_LEN, EMBED_DIM), token 0 = [class] token.
 tokens = np.random.uniform(-1, 1, size=(BATCH, SEQ_LEN, EMBED_DIM)).astype(np.float32)
 
-logits = model.predict(tokens)                       # (BATCH, NUM_CLASSES)
+seq_logits = model.predict(tokens)                   # (BATCH, SEQ_LEN, padded_classes)
+# Host post-processing: take the [class] token (row 0), then the real NUM_CLASSES
+# logits — the remaining columns are PLIO alignment padding (see build_vit_tiny).
+logits = seq_logits[:, 0, :NUM_CLASSES]              # (BATCH, NUM_CLASSES)
 probs = tf.nn.softmax(logits, axis=-1).numpy()       # class probabilities
 pred = int(np.argmax(probs, axis=-1)[0])
 print("logits:", logits[0])
@@ -237,4 +232,66 @@ print("predicted class:", pred, "  p =", probs[0, pred])
 #   co["TakeClassToken"] = TakeClassToken
 #   model = tf.keras.models.load_model(PROJECT_NAME + ".h5", custom_objects=co)
 
+# ── HLS config ──
+cfg = hls4ml.utils.config_from_keras_model(model, granularity='name')
 
+# int8 storage matching QKeras quantized_bits(8, 2): signed, 5 fractional bits.
+# (ap_fixed<8,3> == 8 bits, 3 integer → 5 fractional == quantized_bits(8,2).)
+INT8 = 'fixed<8,3,RND_CONV,SAT,0>'
+
+# HCCS integer-softmax approximation parameters. cols == SEQ_LEN, and the kernel
+# needs cols*B <= 32767 and B - S*Dmax >= 0. CALIBRATE these on real data for
+# accuracy — the values below are only known-legal placeholders.
+HCCS = {'B': 200, 'S': 1, 'Dmax': 100}
+
+
+def _pin(name, prec):
+    if name in cfg['LayerName']:
+        cfg['LayerName'][name].setdefault('Precision', {})['result'] = prec
+
+
+# Q/K/V projections feed the per-head matmuls. The fused QActivation leaves the
+# Dense output at int16 unless int8 is pinned on BOTH the Dense and its _linear.
+# Address them by exact name so the softmax-output activation ("enc{i}_attn_attn_q",
+# which must stay unsigned for HCCS) is NOT caught by an "_attn_q" suffix match.
+for i in range(NUM_ENCODERS):
+    for nm in ('q', 'k', 'v'):
+        base = f'enc{i}_attn_{nm}'
+        _pin(base, INT8)
+        _pin(base + '_linear', INT8)
+
+for name in list(cfg['LayerName']):
+    if name.endswith('_softmax'):
+        # Batched Softmax; the AIE backend copies these knobs to each per-head
+        # Softmax it emits when decomposing the batched attention.
+        cfg['LayerName'][name].update({'approximation': 'hccs', 'hccs': dict(HCCS)})
+    elif name.endswith(('_res1', '_res2')):
+        _pin(name, INT8)          # residual Add needs lhs/rhs/output to share storage
+    elif name.endswith(('_ln1', '_ln2')) or name == 'head_ln':
+        _pin(name, INT8)          # int8 LayerNorm so epsilon 2**-10 is representable
+
+# NOTE: the head/port alignment needed to slice each attention head out of the
+# single Q/K/V projection (cas_num=H on Q/K/V, cas_length=H on the output proj) is
+# applied automatically by the DecomposeBatchedMatmul backend pass.
+
+print('\nLayer precision summary:')
+for nm, lc in cfg.get('LayerName', {}).items():
+    print(f"  {nm}: {lc.get('Precision', {})}")
+
+
+# ── AIE conversion ──
+aie_model = hls4ml.converters.convert_from_keras_model(
+    model,
+    hls_config=cfg,
+    output_dir='proj_aie_' + PROJECT_NAME,
+    backend='aie',
+    project_name='proj_aie_' + PROJECT_NAME,
+    batch_size=BATCH,
+    iterations=ITERS,
+    part=PLATFORM,
+    trace_ir=True,  # dump logical IR after every pass
+)
+
+#aie_model.write()
+aie_model.compile() # x86/ simulation
+#aie_model.build() # target AI Engine simulation, cycle accurate

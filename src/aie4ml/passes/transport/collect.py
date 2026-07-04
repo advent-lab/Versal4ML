@@ -181,6 +181,16 @@ class TransportCollector:
             port_start, port_end = self._descriptor_axis_range(desc, axis_dim)
             overlaps = port_start < end and port_end > start
             if overlaps and not (port_start >= start and port_end <= end):
+                # Sub-port ("packed") slice: the whole slice fits inside one port.
+                # Read the requested sub-range directly via offset_base + a
+                # narrowed buffer_dimension. This covers the class-token slice
+                # (token 0 along the un-partitioned M axis), which can never
+                # align to a port boundary because M is never split into ports.
+                if port_start <= start and port_end >= end:
+                    dims = list(desc['buffer_dimension'])
+                    dims[axis_dim] = int(extent)
+                    base = tuple(int(start) if dim == axis_dim else 0 for dim in range(len(dims)))
+                    return (int(port),), base, tuple(dims)
                 raise NotImplementedError(
                     f'{source_tensor}: slice range [{start}, {end}) crosses producer port {port} '
                     f'range [{port_start}, {port_end}); packed slice/relay is not implemented.'
