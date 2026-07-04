@@ -150,27 +150,28 @@ def _write_execution_section(out: IO, ctx) -> None:
     out.write('\n--- Execution IR ---\n\n')
 
     for inst in instances:
-        cfg = inst.config
-        out.write(f'  {inst.name}  variant={cfg.variant_id}\n')
-        out.write(f'    template={cfg.param_template}  graph={cfg.graph_name}\n')
+        variant_id = getattr(inst.variant, 'variant_id', '?')
+        out.write(f'  {inst.name}  variant={variant_id}\n')
+        out.write(f'    template={inst.param_template}  graph={inst.graph_name}\n')
 
         # Ports
-        if cfg.ports:
-            for tensor_name, binding in cfg.ports.inputs.items():
+        if inst.ports:
+            for tensor_name, binding in inst.ports.inputs.items():
                 out.write(f'    port.in:  {tensor_name}  group={binding.group}  count={binding.count}\n')
-            for tensor_name, binding in cfg.ports.outputs.items():
+            for tensor_name, binding in inst.ports.outputs.items():
                 out.write(f'    port.out: {tensor_name}  group={binding.group}  count={binding.count}\n')
 
         # IO route
-        if cfg.io_route:
+        io_route = getattr(inst, 'io_route', None) or getattr(inst.config, 'io_route', None)
+        if io_route:
             for direction in ('inputs', 'outputs'):
-                routes = cfg.io_route.get(direction, {})
+                routes = io_route.get(direction, {})
                 for tensor_name, mode in routes.items():
                     out.write(f'    io_route.{direction}: {tensor_name} = {mode}\n')
 
-        # Key parameters (variant-specific)
-        params = cfg.parameters
-        if params and hasattr(params, '__dataclass_fields__'):
+        # Key parameters (the resolved config dataclass)
+        params = inst.config
+        if params is not None and hasattr(params, '__dataclass_fields__'):
             _write_params(out, params)
 
         out.write('\n')

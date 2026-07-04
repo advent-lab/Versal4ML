@@ -208,6 +208,35 @@ class LowerToAieIr(ModelOptimizerPass):
             meta['perm'] = [int(x) for x in perm]
             meta['data_format'] = layer.get_attr('data_format')
 
+        if layer.class_name == 'BatchedMatMul':
+            # Runtime a@b of two activation tensors (Q·Kᵀ, attn·V). The AIE
+            # backend decomposes this into per-head rank-2 matmuls before resolve.
+            meta['input_roles'] = ['lhs', 'rhs']
+            meta['use_bias'] = False
+            meta['transpose_b'] = bool(layer.get_attr('transpose_b', False))
+            scale = layer.get_attr('scale', 1.0)
+            meta['scale'] = float(scale) if scale is not None else 1.0
+
+        if layer.class_name == 'Reshape':
+            # Pure view; consumed/removed by the attention-decomposition pass.
+            meta['input_roles'] = ['lhs']
+            target = layer.get_attr('target_shape')
+            if target is not None:
+                meta['target_shape'] = [int(x) for x in target]
+
+        if layer.class_name == 'ClassTokenSlice':
+            # Take token 0 along the sequence axis: (batch, N, D) -> (batch, 1, D).
+            # axis=-2 is the sequence axis; _fold_slice normalizes it against rank.
+            meta['input_roles'] = ['lhs']
+            meta['axis'] = -2
+            meta['slices'] = [{'start': 0, 'extent': 1}]
+            meta['layer_class'] = 'Slice'
+            meta['source_class'] = 'ClassTokenSlice'
+
+        if layer.class_name == 'Merge' and (layer.get_attr('op', '') or '').lower() == 'add':
+            # Residual add (keras Add) -> elementwise add op.
+            meta['input_roles'] = ['lhs', 'rhs']
+
         if layer.class_name == 'Dot':
             # Dot with axes contracts two activation tensors — map to MatMul.
             # Rank-1: (batch, K) x (batch, K) → (batch, 1)
@@ -276,10 +305,17 @@ class LowerToAieIr(ModelOptimizerPass):
             return 'dense'
         if layer.class_name == 'Dot':
             return 'matmul'
+        if layer.class_name == 'BatchedMatMul':
+            # Decomposed into rank-2 matmul instances before resolve.
+            return 'batched_matmul'
         if layer.class_name == 'Transpose':
             return 'transpose'
         if layer.class_name == 'LayerNormalization':
             return 'layer_norm'
+        if layer.class_name == 'ClassTokenSlice':
+            return 'slice'
+        if layer.class_name == 'Merge' and (layer.get_attr('op', '') or '').lower() == 'add':
+            return 'add'
         return layer.class_name.lower()
 
     def _normalize_transpose_perm(self, node: OpNode, output_shape) -> None:

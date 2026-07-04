@@ -4,6 +4,7 @@ from .passes import (
     ClassifyTransportEntries,
     CollectMemoryEntries,
     CompactBufferRank,
+    DecomposeBatchedMatmul,
     FoldApplyAlpha,
     FoldOutputScale,
     FoldViewOps,
@@ -19,6 +20,7 @@ from .passes import (
 )
 
 HLS4ML_FLOW_SPEC = (
+    ('decompose_batched_matmul', DecomposeBatchedMatmul),
     ('force_float', ForceFloatMode),
     ('fold_apply_alpha', FoldApplyAlpha),
     ('fold_output_scale', FoldOutputScale),

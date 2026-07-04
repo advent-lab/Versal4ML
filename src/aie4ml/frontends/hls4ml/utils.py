@@ -110,6 +110,16 @@ def extract_layer_directives(layer, model) -> Dict[str, Any]:
     if io_route_cfg:
         directives['io_route'] = io_route_cfg
 
+    # Integer Softmax approximation (HCCS) knobs. Mirrors the ONNX frontend so a
+    # keras/hls4ml model can configure Softmax via
+    #   cfg['LayerName'][name] = {'approximation': 'hccs', 'hccs': {'B':.., 'S':.., 'Dmax':..}}
+    approximation_cfg = cfg(layer, 'approximation', None)
+    if approximation_cfg is not None:
+        directives['approximation'] = str(approximation_cfg)
+    hccs_cfg = cfg(layer, 'hccs', None)
+    if isinstance(hccs_cfg, dict) and hccs_cfg:
+        directives['hccs'] = dict(hccs_cfg)
+
     return directives
 
 
