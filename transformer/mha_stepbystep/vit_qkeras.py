@@ -173,7 +173,10 @@ def build_vit_tiny(
 # this keeps head_dim=64 (so the 1/sqrt(head_dim)=1/8 attention scale stays a power
 # of two, which the fused matmul output-scale needs). Also keep SEQ_LEN a multiple
 # of 32 (the softmax vector width).
-SEQ_LEN = 128
+# SEQ_LEN=64 (not 128): at 128 the attention block packs too many kernels into one
+# AIE column and the router fails to find a legal solution (aiecompiler 35-3166).
+# 64 tokens keeps the placement routable (matches the known-good ViT-Tiny sim config).
+SEQ_LEN = 64
 EMBED_DIM = 128                    # power of two (LayerNorm kernel constraint)
 NUM_HEADS = 2                      # head_dim = EMBED_DIM // NUM_HEADS = 64
 BATCH = 1
@@ -269,6 +272,15 @@ for name in list(cfg['LayerName']):
         _pin(name, INT8)          # residual Add needs lhs/rhs/output to share storage
     elif name.endswith(('_ln1', '_ln2')) or name == 'head_ln':
         _pin(name, INT8)          # int8 LayerNorm so epsilon 2**-10 is representable
+        # Single-core LayerNorm. The auto-chosen cas_num=8 splits the LN across 8
+        # cascade cores, which makes BOTH its output buffer and the graph-input
+        # distribution buffer 8-way ported. A memtile has only 8 stream ports
+        # (MaxMemTileInPorts=8), so those 8-way buffers max out the memtile switch
+        # and the AIE router fails to route (aiecompiler 35-3166) — the congested
+        # nets all terminate on those buffers. cas_num=1 collapses them to 1 port.
+        # The LN fits one core here (128 feat x <=64 tokens int8 = <=8 KB < 16 KB).
+        cfg['LayerName'][name]['cas_num'] = 1
+        cfg['LayerName'][name]['cas_length'] = 1
 
 # NOTE: the head/port alignment needed to slice each attention head out of the
 # single Q/K/V projection (cas_num=H on Q/K/V, cas_length=H on the output proj) is
@@ -294,4 +306,4 @@ aie_model = hls4ml.converters.convert_from_keras_model(
 
 #aie_model.write()
 aie_model.compile() # x86/ simulation
-#aie_model.build() # target AI Engine simulation, cycle accurate
+aie_model.build() # target AI Engine simulation, cycle accurate
