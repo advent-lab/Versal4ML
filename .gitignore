@@ -8,12 +8,9 @@ src/aie4ml.egg*
 *.png
 *.log
 keras_model/**
-transformer/**
 
 *proj_aie*
-transformer/mha_stepbystep_1/mha_dot_128.onnx
-transformer/mha_stepbystep_1/mha_dot_128.png
-transformer/mha_stepbystep_1/mha_dot_ViT_size.onnx
-transformer/mha_stepbystep_1/mha_dot_ViT_size.png
-transformer/mha_stepbystep_1/mha_stepbystep_ViT_size.py
-transformer/mha_stepbystep_1/mha_stepbystep.py
+
+venv/**
+
+lib/**

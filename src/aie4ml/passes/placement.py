@@ -205,6 +205,16 @@ def _coerce_rect(footprint: Any) -> Rect:
     # Preserve the old dense-like bank-conflict spacing by default.
     default_keepout_left = 1 if input_face.side == 'left' else 0
 
+    # Single-tile kernels (attention score/ctx matmuls, softmax) otherwise pack
+    # densely into ONE column; that over-subscribes the column's stream switches
+    # and makes the AIE router fail to find a legal solution (aiecompiler 35-3166).
+    # A 1-row vertical keepout forces the placer to spread them across the (mostly
+    # empty) array so each gets routing channels. Multi-row kernels already span
+    # rows and pack less densely, so they skip this — and a full-height LayerNorm
+    # cascade (h == device rows) MUST NOT get vertical keepout or it becomes
+    # unplaceable. Overridable per-kernel via the footprint's keepout_top/bottom.
+    default_keepout_v = 1 if h == 1 else 0
+
     return Rect(
         w=w,
         h=h,
@@ -212,8 +222,8 @@ def _coerce_rect(footprint: Any) -> Rect:
         output_face=output_face,
         keepout_left=int(extras.get('keepout_left', default_keepout_left)),
         keepout_right=int(extras.get('keepout_right', 0)),
-        keepout_top=int(extras.get('keepout_top', 0)),
-        keepout_bottom=int(extras.get('keepout_bottom', 0)),
+        keepout_top=int(extras.get('keepout_top', default_keepout_v)),
+        keepout_bottom=int(extras.get('keepout_bottom', default_keepout_v)),
         extras=extras,
     )
 
