@@ -61,6 +61,9 @@ To build the projection layer a `Linear` layer or a `Conv2d` layer is used. (The
     -[x] Implement the ViT-Tiny model using QKeras
     -[x] Compile the model on the hardware
     -[ ] Compare the output
+    -[ ] Run with actual ViT embedding dimension of 192, keeping the head 1 if possible. Keeping the head one since head value of 3 is not a multiple of 2
+    -[ ] Run with actual ViT config: em_dim = 192, #head = 3 and seq_len = 197
+    
 
 ## NOTE:
     - No class token and positional embedding as the goal is purely hardware-shape testing
