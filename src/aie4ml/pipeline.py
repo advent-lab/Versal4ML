@@ -6,7 +6,7 @@ from .passes import (
     CompactBufferRank,
     ExcisePLNodes,
     FoldApplyAlpha,
-    FoldOutputScale,
+    FoldScale,
     FoldViewOps,
     ForceFloatMode,
     FuseActivationCasts,
@@ -22,7 +22,7 @@ from .passes import (
 HLS4ML_FLOW_SPEC = (
     ('force_float', ForceFloatMode),
     ('fold_apply_alpha', FoldApplyAlpha),
-    ('fold_output_scale', FoldOutputScale),
+    ('fold_scale', FoldScale),
     ('fuse', FuseActivationCasts),
     ('fold_views', FoldViewOps),
     ('pl_excise', ExcisePLNodes),
