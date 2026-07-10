@@ -27,9 +27,7 @@ tf.random.set_seed(42)
 
 PLATFORM = 'xilinx_vek280_base_202520_1'
 
-# Base name; a "_s{SEQ_LEN}_d{EMBED_DIM}_h{NUM_HEADS}" suffix is appended once the
-# config constants are defined, so the project dir always reflects the real shapes.
-PROJECT_NAME = 'ViT_Transformer_qkeras'
+PROJECT_NAME = 'ViT_Transformer_qkeras_vit_seq192_embed192_head1'
 
 # Quantized ViT-Tiny (QKeras)
 # **Vision Transformer (ViT-Tiny)** using the QKeras functional API.
