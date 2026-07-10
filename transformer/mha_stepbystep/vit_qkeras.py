@@ -388,4 +388,4 @@ aie_model = hls4ml.converters.convert_from_keras_model(
 
 #aie_model.write()
 aie_model.compile() # x86/ simulation
-aie_model.build() # target AI Engine simulation, cycle accurate
+#aie_model.build() # target AI Engine simulation, cycle accurate
