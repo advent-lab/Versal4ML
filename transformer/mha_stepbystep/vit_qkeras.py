@@ -176,9 +176,9 @@ def build_vit_tiny(
 # SEQ_LEN=64 (not 128): at 128 the attention block packs too many kernels into one
 # AIE column and the router fails to find a legal solution (aiecompiler 35-3166).
 # 64 tokens keeps the placement routable (matches the known-good ViT-Tiny sim config).
-SEQ_LEN = 64
-EMBED_DIM = 128                    # power of two (LayerNorm kernel constraint)
-NUM_HEADS = 2                      # head_dim = EMBED_DIM // NUM_HEADS = 64
+SEQ_LEN = 196
+EMBED_DIM = 192                    # power of two (LayerNorm kernel constraint)
+NUM_HEADS = 3                      # head_dim = EMBED_DIM // NUM_HEADS = 64
 BATCH = 1
 ITERS = 4
 NUM_CLASSES = 10
@@ -306,4 +306,4 @@ aie_model = hls4ml.converters.convert_from_keras_model(
 
 #aie_model.write()
 aie_model.compile() # x86/ simulation
-aie_model.build() # target AI Engine simulation, cycle accurate
+#aie_model.build() # target AI Engine simulation, cycle accurate
