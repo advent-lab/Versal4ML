@@ -27,7 +27,9 @@ tf.random.set_seed(42)
 
 PLATFORM = 'xilinx_vek280_base_202520_1'
 
-PROJECT_NAME = 'ViT_Transformer_qkeras_vit_seq192_embed192_head1'
+# Base name; a "_s{SEQ_LEN}_d{EMBED_DIM}_h{NUM_HEADS}" suffix is appended once the
+# config constants are defined, so the project dir always reflects the real shapes.
+PROJECT_NAME = 'ViT_Transformer_qkeras'
 
 # Quantized ViT-Tiny (QKeras)
 # **Vision Transformer (ViT-Tiny)** using the QKeras functional API.
@@ -386,4 +388,4 @@ aie_model = hls4ml.converters.convert_from_keras_model(
 
 #aie_model.write()
 aie_model.compile() # x86/ simulation
-#aie_model.build() # target AI Engine simulation, cycle accurate
+aie_model.build() # target AI Engine simulation, cycle accurate
