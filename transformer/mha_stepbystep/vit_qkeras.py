@@ -27,7 +27,7 @@ tf.random.set_seed(42)
 
 PLATFORM = 'xilinx_vek280_base_202520_1'
 
-PROJECT_NAME = 'ViT_Transformer_qkeras'
+PROJECT_NAME = 'ViT_Transformer_qkeras_vit_seq192_embed192_head1'
 
 # Quantized ViT-Tiny (QKeras)
 # **Vision Transformer (ViT-Tiny)** using the QKeras functional API.
@@ -124,11 +124,11 @@ def encoder_block(x, dim, heads, mlp_hidden, idx):
 
 # %%
 def build_vit_tiny(
-    seq_len=128,        # tokens per image, incl. the [class] token at index 0
+    seq_len=196,        # tokens per image, incl. the [class] token at index 0
                         # (ViT-Tiny reference @224/16: 14*14 patches + 1 = 197)
     embed_dim=192,      # ViT-Tiny
     heads=3,            # ViT-Tiny  → head_dim = 64
-    depth=2,            # ViT-Tiny reference: 12
+    depth=1,            # ViT-Tiny reference: 12
     mlp_hidden=None,    # defaults to 4 × embed_dim (ViT-Tiny: 768)
     num_classes=10,     # ViT-Tiny reference: 1000
     batch_size=1,
