@@ -67,3 +67,15 @@ To build the projection layer a `Linear` layer or a `Conv2d` layer is used. (The
 
 ## NOTE:
     - No class token and positional embedding as the goal is purely hardware-shape testing
+
+
+
+| Variant	| Layers (L) | Embedding (D) |	Heads (H) | MLP Hidden | Params | FLOPs (G) |
+| --- | --- | --- | --- | --- | --- | --- |
+| ViT-Tiny | 12 | 192| 3 | 768 | 5.7 M | 1.3 |
+| ViT-Small | 12 | 384 | 6 | 1536 | 22 M | 4.6 |
+| ViT-Base | 12 | 768 | 12 | 3072 | 86 M | 17.6 |
+    
+
+https://github.com/erow/PoorViTs
+https://www.emergentmind.com/topics/vit-small-tiny    
