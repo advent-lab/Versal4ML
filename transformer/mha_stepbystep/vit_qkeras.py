@@ -182,10 +182,11 @@ def build_vit_tiny(
 # matmul family, which does not exist yet (cas_num splits N, cas_length splits K,
 # nothing splits M).
 #
-# SEQ_LEN=64 is the hardware bring-up point: at 64 tokens the LayerNorm tile is
-# 64*192 = 12 KB < 16 KB, so LN keeps cas_num=1 and avoids the memtile port
-# pressure that makes the router fail (see the cas_num note below).
-SEQ_LEN = 64
+# LayerNorm cas_num is no longer hardcoded: it is computed as the smallest split
+# that fits a bank (see _ln_min_cas_num in the HLS-config section), so the config
+# scales with SEQ_LEN — 64 keeps LN on one core, 128/160 use two, all with a low
+# memtile port count. 64 remains the simplest hardware bring-up point.
+SEQ_LEN = 128
 EMBED_DIM = 192                    # ViT-Tiny; need not be a power of two
 NUM_HEADS = 3                      # head_dim = EMBED_DIM // NUM_HEADS = 64
 BATCH = 1
@@ -265,6 +266,32 @@ def _pin(name, prec):
         cfg['LayerName'][name].setdefault('Precision', {})['result'] = prec
 
 
+def _ln_min_cas_num(rows, feat, elem_bytes=1, bank_bytes=16384, max_cas=8):
+    """Smallest LayerNorm cas_num that fits one core's tile in a single bank.
+
+    The int8 LN kernel needs the whole feature row per core, so only the token
+    (row) axis is split across `cas_num` cores; each core then holds
+    (rows / cas_num) * feat * elem_bytes and that must be <= one 16 KB bank.
+    We take the SMALLEST cas_num that fits (not the resolver's default, which is
+    the largest): fewer cores means fewer memtile stream ports, and an 8-way LN
+    maxes out the memtile's 8 ports and makes the router fail (aiecompiler
+    35-3166). cas_num must also divide `rows` exactly. This scales the config
+    with SEQ_LEN automatically: cas_num=1 at 64 tokens, 2 at 128/160, etc.
+    """
+    for d in range(1, max_cas + 1):
+        if rows % d == 0 and (rows // d) * feat * elem_bytes <= bank_bytes:
+            return d
+    raise ValueError(
+        f'LayerNorm rows={rows} feat={feat} does not fit one {bank_bytes}B bank '
+        f'even split across {max_cas} cores; SEQ_LEN is too large for on-core LN.'
+    )
+
+
+# int8 LN, so 1 byte/elem. All LayerNorms here normalise over EMBED_DIM, so one
+# value applies to every LN (encoder ln1/ln2 and the head_ln).
+LN_CAS_NUM = _ln_min_cas_num(SEQ_LEN, EMBED_DIM)
+
+
 # Q/K/V projections feed the per-head matmuls. The fused QActivation leaves the
 # Dense output at int16 unless int8 is pinned on BOTH the Dense and its _linear.
 # Address them by exact name so the softmax-output activation ("enc{i}_attn_attn_q",
@@ -284,16 +311,14 @@ for name in list(cfg['LayerName']):
         _pin(name, INT8)          # residual Add needs lhs/rhs/output to share storage
     elif name.endswith(('_ln1', '_ln2')) or name == 'head_ln':
         _pin(name, INT8)          # int8 LayerNorm so epsilon 2**-10 is representable
-        # Single-core LayerNorm. The auto-chosen cas_num=8 splits the LN across 8
-        # cascade cores, which makes BOTH its output buffer and the graph-input
-        # distribution buffer 8-way ported. A memtile has only 8 stream ports
-        # (MaxMemTileInPorts=8), so those 8-way buffers max out the memtile switch
-        # and the AIE router fails to route (aiecompiler 35-3166) — the congested
-        # nets all terminate on those buffers. cas_num=1 collapses them to 1 port.
-        # The LN fits one core here (192 feat x 64 tokens int8 = 12 KB < 16 KB).
-        # Above SEQ_LEN=64 the tile exceeds 16 KB, cas_num must grow, and the
-        # routing pressure described above comes back.
-        cfg['LayerName'][name]['cas_num'] = 1
+        # LayerNorm cascade width, set to the SMALLEST value that fits a bank
+        # (see _ln_min_cas_num). The resolver's own default is the LARGEST that
+        # fits (it scans cas_num 8→1), which makes both the LN output buffer and
+        # the graph-input distribution buffer 8-way ported; a memtile has only 8
+        # stream ports (MaxMemTileInPorts=8), so an 8-way LN maxes the memtile
+        # switch and the router fails (aiecompiler 35-3166). Pinning the minimum
+        # keeps the port count low: cas_num=1 at SEQ_LEN=64, 2 at 128/160.
+        cfg['LayerName'][name]['cas_num'] = LN_CAS_NUM
         cfg['LayerName'][name]['cas_length'] = 1
 
 # NOTE: the head/port alignment needed to slice each attention head out of the
