@@ -87,7 +87,7 @@ void layernorm_i8<ConfigT>::layernorm_row(
     const int32_t sum_x  = aie::reduce_add(acc_sum.template to_vector<int32>(0));
     const int32_t sum_sq = aie::reduce_add(acc_sq .template to_vector<int32>(0));
 
-    const int32_t mu = (sum_x + (1 << (LOG2_COLS - 1))) >> LOG2_COLS;
+    const int32_t mu = floor_div_cols(sum_x + (COLS >> 1));
 
     // Numerically stable: sum((x-mu)^2) = sum_sq - 2*mu*sum_x + N*mu^2, then /N.
     // The naive formula (sum_sq/N - mu^2) has catastrophic cancellation for shifted
@@ -98,8 +98,7 @@ void layernorm_i8<ConfigT>::layernorm_row(
     // (16 KiB), so |sum_sq|, |2*mu*sum_x|, |COLS*mu*mu| each stay under ~512M.
     // Worst-case partial sum < 1B, well below int32 max (2.1B).
     const int32_t centered_sq = sum_sq - 2 * mu * sum_x + COLS * mu * mu;
-    int32_t var = centered_sq >> LOG2_COLS;
-    if (var < 0) var = 0;
+    int32_t var = (centered_sq <= 0) ? 0 : (centered_sq / COLS);
 
     const int32_t inv_std   = isqrt_q15(var + (int32_t)ConfigT::EPS_Q0);
     const int16_t inv_std16 = (int16_t)std::min((int32_t)32767, inv_std);

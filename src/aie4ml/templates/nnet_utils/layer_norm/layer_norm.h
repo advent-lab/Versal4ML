@@ -33,11 +33,14 @@ public:
     static constexpr int OUT_SHIFT   = ConfigT::OUT_SHIFT;
     static constexpr int NORM_SHIFT  = 15;
 
-    static constexpr int LOG2_COLS = []() constexpr {
-        int n = COLS, c = 0;
-        while (n > 1) { n >>= 1; ++c; }
-        return c;
-    }();
+    // floor(x / COLS) for any COLS >= 1. COLS is a compile-time constant, so the
+    // compiler lowers this to a multiply-high sequence rather than a real divide.
+    // C++ '/' truncates toward zero, so negative x needs the bias term to floor.
+    // Safe for |x| well under INT32_MAX; validate_layernorm_tile_contract caps
+    // COLS so sum_x and centered_sq stay under ~512M (see layer_norm.cpp).
+    static constexpr int32_t floor_div_cols(int32_t x) {
+        return (x >= 0) ? (x / COLS) : -(((COLS - 1) - x) / COLS);
+    }
 
     layernorm_i8();
 

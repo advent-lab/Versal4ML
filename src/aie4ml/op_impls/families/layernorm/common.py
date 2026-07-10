@@ -55,10 +55,8 @@ def validate_layernorm_tile_contract(
             f'{node_name}: full_inner={full_inner} is not a multiple of vec_size={vec_size}; '
             'the resolver must align full_inner before building the view.'
         )
-    if full_inner <= 0 or (full_inner & (full_inner - 1)) != 0:
-        raise ValueError(
-            f'{node_name}: full_inner={full_inner} must be a power of two for the integer LayerNorm kernel.'
-        )
+    if full_inner <= 0:
+        raise ValueError(f'{node_name}: full_inner={full_inner} must be positive.')
 
     in_bytes = tile_outer * full_inner * storage_bytes_for_spec(precision['lhs'])
     out_bytes = tile_outer * full_inner * storage_bytes_for_spec(precision['output'])

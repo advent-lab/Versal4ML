@@ -27,7 +27,9 @@ tf.random.set_seed(42)
 
 PLATFORM = 'xilinx_vek280_base_202520_1'
 
-PROJECT_NAME = 'ViT_Transformer_qkeras_vit_seq192_embed192_head1'
+# Base name; a "_s{SEQ_LEN}_d{EMBED_DIM}_h{NUM_HEADS}" suffix is appended once the
+# config constants are defined, so the project dir always reflects the real shapes.
+PROJECT_NAME = 'ViT_Transformer_qkeras'
 
 # Quantized ViT-Tiny (QKeras)
 # **Vision Transformer (ViT-Tiny)** using the QKeras functional API.
@@ -166,23 +168,33 @@ def build_vit_tiny(
     return Model(inp, out, name="vit_tiny")
 
 # %%
-# Reduced config for AIE simulation.
-# Full ViT-Tiny reference: SEQ_LEN=197 (224/16 → 14×14 patches + CLS), NUM_ENCODERS=12.
-# NOTE: EMBED_DIM is 128 (a power of two) instead of ViT-Tiny's 192, because the
-# integer LayerNorm kernel requires a power-of-two feature dimension. With 2 heads
-# this keeps head_dim=64 (so the 1/sqrt(head_dim)=1/8 attention scale stays a power
-# of two, which the fused matmul output-scale needs). Also keep SEQ_LEN a multiple
-# of 32 (the softmax vector width).
-# SEQ_LEN=64 (not 128): at 128 the attention block packs too many kernels into one
-# AIE column and the router fails to find a legal solution (aiecompiler 35-3166).
-# 64 tokens keeps the placement routable (matches the known-good ViT-Tiny sim config).
-SEQ_LEN = 196
-EMBED_DIM = 192                    # power of two (LayerNorm kernel constraint)
+# Reduced config for AIE. Full ViT-Tiny reference: SEQ_LEN=197 (224/16 → 14×14
+# patches + CLS), NUM_ENCODERS=12.
+#
+# EMBED_DIM/NUM_HEADS are the ViT-Tiny reference values. head_dim = 192/3 = 64, so
+# the 1/sqrt(head_dim)=1/8 attention scale stays a power of two — required by the
+# fused matmul output-scale, which only implements shift-based scaling.
+#
+# SEQ_LEN must be a multiple of 32 (the int8 softmax vector width) and is capped at
+# 160 by MLP fc1 tile memory: cas_num maxes out at 8, so fc1's per-core output tile
+# is SEQ_LEN * ceil(768/8) = SEQ_LEN * 96 bytes and must fit one 16 KB bank
+# (SEQ_LEN <= 170). Reaching the reference 197 needs token-axis blocking in the
+# matmul family, which does not exist yet (cas_num splits N, cas_length splits K,
+# nothing splits M).
+#
+# SEQ_LEN=64 is the hardware bring-up point: at 64 tokens the LayerNorm tile is
+# 64*192 = 12 KB < 16 KB, so LN keeps cas_num=1 and avoids the memtile port
+# pressure that makes the router fail (see the cas_num note below).
+SEQ_LEN = 64
+EMBED_DIM = 192                    # ViT-Tiny; need not be a power of two
 NUM_HEADS = 3                      # head_dim = EMBED_DIM // NUM_HEADS = 64
 BATCH = 1
 ITERS = 4
 NUM_CLASSES = 10
 NUM_ENCODERS = 1
+
+# Make the project dir reflect the real shapes (see PROJECT_NAME note above).
+PROJECT_NAME = f'{PROJECT_NAME}_s{SEQ_LEN}_d{EMBED_DIM}_h{NUM_HEADS}'
 
 model = build_vit_tiny(
     seq_len=SEQ_LEN,
@@ -278,7 +290,9 @@ for name in list(cfg['LayerName']):
         # (MaxMemTileInPorts=8), so those 8-way buffers max out the memtile switch
         # and the AIE router fails to route (aiecompiler 35-3166) — the congested
         # nets all terminate on those buffers. cas_num=1 collapses them to 1 port.
-        # The LN fits one core here (128 feat x <=64 tokens int8 = <=8 KB < 16 KB).
+        # The LN fits one core here (192 feat x 64 tokens int8 = 12 KB < 16 KB).
+        # Above SEQ_LEN=64 the tile exceeds 16 KB, cas_num must grow, and the
+        # routing pressure described above comes back.
         cfg['LayerName'][name]['cas_num'] = 1
         cfg['LayerName'][name]['cas_length'] = 1
 
@@ -306,4 +320,4 @@ aie_model = hls4ml.converters.convert_from_keras_model(
 
 #aie_model.write()
 aie_model.compile() # x86/ simulation
-#aie_model.build() # target AI Engine simulation, cycle accurate
+aie_model.build() # target AI Engine simulation, cycle accurate

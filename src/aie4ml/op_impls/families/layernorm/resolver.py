@@ -170,10 +170,8 @@ class LayerNormResolver:
                 f'{node.name}: full_inner={full_inner} must be a multiple of vec_size={vec_size}; '
                 'pad the inner dimension before LayerNorm.'
             )
-        if full_inner <= 0 or (full_inner & (full_inner - 1)) != 0:
-            raise ValueError(
-                f'{node.name}: full_inner={full_inner} must be a power of two for the integer LayerNorm kernel.'
-            )
+        if full_inner <= 0:
+            raise ValueError(f'{node.name}: full_inner={full_inner} must be positive.')
 
         in_contract = input_contracts.get(in_tensor.name)
         parallel_cfg = (directives or {}).get('parallelism', {}) or {}
