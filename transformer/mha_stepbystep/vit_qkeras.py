@@ -168,31 +168,48 @@ def build_vit_tiny(
     return Model(inp, out, name="vit_tiny")
 
 # %%
-# Reduced config for AIE. Full ViT-Tiny reference: SEQ_LEN=197 (224/16 → 14×14
-# patches + CLS), NUM_ENCODERS=12.
+# ViT-Tiny at the reference sequence length, run as a padded 256.
 #
 # EMBED_DIM/NUM_HEADS are the ViT-Tiny reference values. head_dim = 192/3 = 64, so
 # the 1/sqrt(head_dim)=1/8 attention scale stays a power of two — required by the
 # fused matmul output-scale, which only implements shift-based scaling.
 #
-# SEQ_LEN must be a multiple of 32 (the int8 softmax vector width) and is capped at
-# 160 by MLP fc1 tile memory: cas_num maxes out at 8, so fc1's per-core output tile
-# is SEQ_LEN * ceil(768/8) = SEQ_LEN * 96 bytes and must fit one 16 KB bank
-# (SEQ_LEN <= 170). Reaching the reference 197 needs token-axis blocking in the
-# matmul family, which does not exist yet (cas_num splits N, cas_length splits K,
-# nothing splits M).
+# SEQ_VALID = 197 is the real token count (14×14 patches + CLS). SEQ_LEN is the
+# physical, padded length actually computed on the array. Padding is EXACT, not an
+# approximation: every op except attention is per-token, and the softmax masks the
+# pad keys out of the max and the sum (`cols_valid`), so a padded key contributes
+# nothing to attn·V. The padded query rows compute garbage that nothing reads — the
+# host takes token 0's logits (see build_vit_tiny).
 #
-# LayerNorm cas_num is no longer hardcoded: it is computed as the smallest split
-# that fits a bank (see _ln_min_cas_num in the HLS-config section), so the config
-# scales with SEQ_LEN — 64 keeps LN on one core, 128/160 use two, all with a low
-# memtile port count. 64 remains the simplest hardware bring-up point.
-SEQ_LEN = 128
+# SEQ_LEN is 256, not 224, because the pad length must make every cascade split land
+# on a vector boundary. A matmul port is addressed at `port * tile_inner` using the
+# ALIGNED per-port slice as its stride, so an axis whose split does not divide evenly
+# has its last port read past the end of the producer's buffer. At 224 the attn·V K
+# split is 224/4 = 56, which pads up to 64, and 4 × 64 = 256 > 224 — the ports overrun
+# the softmax buffer (the resolver now rejects this rather than emitting it; you get
+# "no valid parallelism fits tile memory"). The only exact splits at 224 need 7-wide
+# cascades, which do not place. At 256 every split divides: attn·V K = 256/4 = 64,
+# Q·Kᵀ N = 256/4 = 64, LayerNorm rows = 256/4 = 64, MLP row groups = 256/2 = 128. The
+# ~14% extra compute buys an array-legal, exactly-tiled graph.
+SEQ_LEN = 256                      # physical, padded (8 × 32-lane softmax vectors)
+SEQ_VALID = 197                    # real tokens: 14×14 patches + CLS
 EMBED_DIM = 192                    # ViT-Tiny; need not be a power of two
 NUM_HEADS = 3                      # head_dim = EMBED_DIM // NUM_HEADS = 64
 BATCH = 1
 ITERS = 4
 NUM_CLASSES = 10
 NUM_ENCODERS = 1
+
+# The VEK280 catalog reserves the leftmost columns (ColumnStart=7), leaving 31 of 38
+# usable. The full-length ViT needs the extra width: at the catalog default the
+# placement search finds no legal arrangement; at 1 (37 usable columns) it does.
+COLUMN_START = 1
+
+# Ping-pong depth of the materialized shared buffers. The default 2 costs two DMA
+# buffer descriptors per port, and the K/V/Q buffers each carry 1 writer + 4 readers;
+# at this size that exhausts the memtile's fixed BD pool (aiecompiler 77-4352).
+# 1 halves the BD demand, trading the producer/consumer write-read overlap for budget.
+SHARED_BUFFER_NUM_BUFFERS = 1
 
 # Make the project dir reflect the real shapes (see PROJECT_NAME note above).
 PROJECT_NAME = f'{PROJECT_NAME}_s{SEQ_LEN}_d{EMBED_DIM}_h{NUM_HEADS}'
@@ -226,8 +243,18 @@ model.save(PROJECT_NAME + ".h5")
 # ---- Inference ----
 # The model takes pre-embedded tokens, not raw images:
 # a float32 tensor of shape (BATCH, SEQ_LEN, EMBED_DIM), token 0 = [class] token.
+#
+# Rows [SEQ_VALID, SEQ_LEN) are padding and MUST be zeroed. The softmax masks the pad
+# *keys* out of attention, but the pad rows still flow through every per-token op, so
+# leaving them as noise wastes range in the int8 activations.
 tokens = np.random.uniform(-1, 1, size=(BATCH, SEQ_LEN, EMBED_DIM)).astype(np.float32)
+tokens[:, SEQ_VALID:, :] = 0.0
 
+# NOTE: this Keras model is NOT a valid oracle for the padded AIE build. It has no
+# attention mask, so it attends over the pad keys while the AIE excludes them via
+# cols_valid. To check the AIE's CLS output against float, build the model at
+# seq_len=SEQ_VALID and run it on the real 197 tokens. Use the padded model only to
+# exercise shapes.
 seq_logits = model.predict(tokens)                   # (BATCH, SEQ_LEN, padded_classes)
 # Host post-processing: take the [class] token (row 0), then the real NUM_CLASSES
 # logits — the remaining columns are PLIO alignment padding (see build_vit_tiny).
@@ -256,9 +283,10 @@ cfg = hls4ml.utils.config_from_keras_model(model, granularity='name')
 INT8 = 'fixed<8,3,RND_CONV,SAT,0>'
 
 # HCCS integer-softmax approximation parameters. cols == SEQ_LEN, and the kernel
-# needs cols*B <= 32767 and B - S*Dmax >= 0. CALIBRATE these on real data for
-# accuracy — the values below are only known-legal placeholders.
-HCCS = {'B': 200, 'S': 1, 'Dmax': 100}
+# needs cols*B <= 32767 (the score sum must fit int16) and B - S*Dmax >= 0. B is
+# therefore capped by the sequence length: 127 at SEQ_LEN=256. CALIBRATE these on real
+# data for accuracy — the values below are only known-legal placeholders.
+HCCS = {'B': min(200, 32767 // SEQ_LEN), 'S': 1, 'Dmax': 100}
 
 
 def _pin(name, prec):
@@ -307,8 +335,21 @@ for name in list(cfg['LayerName']):
         # Batched Softmax; the AIE backend copies these knobs to each per-head
         # Softmax it emits when decomposing the batched attention.
         cfg['LayerName'][name].update({'approximation': 'hccs', 'hccs': dict(HCCS)})
+        # Pad-key masking: the kernel excludes lanes [SEQ_VALID, SEQ_LEN) from both the
+        # max and the sum and writes 0 for them, so attn·V's reduction over the padded
+        # keys contributes nothing. This is what makes the 197 → 256 pad exact — without
+        # it the padded keys would compete for softmax mass with the real ones.
+        cfg['LayerName'][name]['cols_valid'] = SEQ_VALID
     elif name.endswith(('_res1', '_res2')):
         _pin(name, INT8)          # residual Add needs lhs/rhs/output to share storage
+        # Pin the Add to the TOKEN axis. By default an elementwise op inherits its LHS
+        # producer's contract, and the residual LHS is a Dense — feature-partitioned. The
+        # MLP row decomposition (DecomposeMlpRows, needed above ~170 tokens) slices this
+        # add's output on rows, and a row-slice of a feature-partitioned buffer is not
+        # expressible: every port spans the full token range. Forcing 'outer' re-stages
+        # the mismatched inputs through a memtile so the ports partition tokens instead.
+        cfg['LayerName'][name]['staging_contract'] = 'outer'
+        cfg['LayerName'][name]['cas_num'] = LN_CAS_NUM
     elif name.endswith(('_ln1', '_ln2')) or name == 'head_ln':
         _pin(name, INT8)          # int8 LayerNorm so epsilon 2**-10 is representable
         # LayerNorm cascade width, set to the SMALLEST value that fits a bank
@@ -340,6 +381,8 @@ aie_model = hls4ml.converters.convert_from_keras_model(
     batch_size=BATCH,
     iterations=ITERS,
     part=PLATFORM,
+    column_start=COLUMN_START,
+    shared_buffer_num_buffers=SHARED_BUFFER_NUM_BUFFERS,
     trace_ir=True,  # dump logical IR after every pass
 )
 
