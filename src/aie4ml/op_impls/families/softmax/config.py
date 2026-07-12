@@ -18,6 +18,7 @@ class SoftmaxConfig:
     parallelism: SoftmaxParallelismConfig
     param_sets: int
     vec_size: int
+    cols_valid: int
     inv_shift: int
     use_clb: bool
     io_views: Dict[str, TensorView]

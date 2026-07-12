@@ -5,6 +5,7 @@ from .passes import (
     CollectMemoryEntries,
     CompactBufferRank,
     DecomposeBatchedMatmul,
+    DecomposeMlpRows,
     FoldApplyAlpha,
     FoldOutputScale,
     FoldViewOps,
@@ -16,11 +17,13 @@ from .passes import (
     MaterializeMemoryPlan,
     PackKernelArtifacts,
     PlaceKernels,
+    PlaceSharedBuffers,
     Resolve,
 )
 
 HLS4ML_FLOW_SPEC = (
     ('decompose_batched_matmul', DecomposeBatchedMatmul),
+    ('decompose_mlp_rows', DecomposeMlpRows),
     ('force_float', ForceFloatMode),
     ('fold_apply_alpha', FoldApplyAlpha),
     ('fold_output_scale', FoldOutputScale),
@@ -36,6 +39,7 @@ HLS4ML_FLOW_SPEC = (
     ('memtile_legalize', LegalizeMemtilePortLimits),
     ('memory_plan', MaterializeMemoryPlan),
     ('compact_batch', CompactBufferRank),
+    ('place_shared_buffers', PlaceSharedBuffers),
 )
 
 DEFAULT_PIPELINE = tuple(pass_cls for _, pass_cls in HLS4ML_FLOW_SPEC)

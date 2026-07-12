@@ -47,6 +47,13 @@ struct graph_plan {
     {% endfor %}
 {% endfor %}
 
+{# One memtile per shared buffer, so no memtile's DMA channels are overrun (aiecompiler
+   77-4353). Emitted only when collocation would actually overflow; otherwise buffer
+   placement is left to aiecompiler. #}
+{% for p in graph_plan.buffer_placements or [] %}
+    adf::location<adf::buffer>(self.{{ p.name }}) = {% if p.offsets|length > 1 %}{ {% for off in p.offsets %}adf::address({{ p.col }}, {{ p.row }}, {{ off }}){{ ", " if not loop.last }}{% endfor %} }{% else %}adf::address({{ p.col }}, {{ p.row }}, {{ p.offsets[0] }}){% endif %};
+{% endfor %}
+
 {% for dim in graph_plan.port_dimensions %}
     dimensions(self.{{ dim.endpoint }}) = { {{ dim.elements }} };
 {% endfor %}

@@ -72,8 +72,17 @@ class SoftmaxResolver:
         vec_size = softmax_vec_size(precision['lhs'], device)
         if full_inner % vec_size != 0:
             raise ValueError(
-                f'{node.name}: softmax axis length {full_inner} must be a multiple of vec_size={vec_size}; '
-                'pad the softmax dimension before lowering.'
+                f'{node.name}: softmax buffer stride {full_inner} must be a multiple of vec_size={vec_size}; '
+                'pad the key axis to a multiple of vec_size before lowering.'
+            )
+        # The key axis is padded up to a vec_size multiple upstream; cols_valid is
+        # the logical key count. The kernel masks the pad lanes [cols_valid, full_inner)
+        # out of the max/sum and writes 0 for them, so attn·V's reduction over the
+        # padded keys contributes nothing. Default: no padding (cols_valid == stride).
+        cols_valid = int((directives or {}).get('cols_valid', full_inner))
+        if cols_valid < 1 or cols_valid > full_inner:
+            raise ValueError(
+                f'{node.name}: cols_valid={cols_valid} must be in [1, {full_inner}] (softmax key stride).'
             )
 
         cas_length = int(parallel_cfg.get('cas_length', 1))
@@ -127,6 +136,7 @@ class SoftmaxResolver:
             parallelism=SoftmaxParallelismConfig(cas_num=int(tiling.cas_num), cas_length=cas_length),
             param_sets=int(param_sets),
             vec_size=int(vec_size),
+            cols_valid=int(cols_valid),
             inv_shift=int(hccs.get('inv_shift', DEFAULT_INV_SHIFT)),
             use_clb=bool(hccs.get('use_clb', False)),
             io_views=io_views,
