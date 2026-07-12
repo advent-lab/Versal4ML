@@ -153,6 +153,7 @@ class DecomposeBatchedMatmul(AIEPass):
         if av is None or av.op_type != 'batched_matmul':
             raise NotImplementedError(f'{qk.name}: expected the attn·V batched matmul after softmax.')
         dead[id(av)] = av
+        av_directives = dict(av.directives or {})   # carry cas_length/etc to each head
         v_operand = input_tensor_for_role(av, 'rhs')
         act_v = self._trace_projection(v_operand, dead)
 
@@ -193,6 +194,13 @@ class DecomposeBatchedMatmul(AIEPass):
                 out_shape=self._replace_last2(attn_h.shape, n_tokens, head_dim),
                 out_precision=ctx_prec,
                 scale=1.0,
+                # Carry the batched attn·V layer's own knobs (e.g. cas_length) to each head,
+                # mirroring softmax_directives. Without this the resolver picks the K split
+                # itself, and it does not check that the ALIGNED slices tile the key axis:
+                # at 224 keys a 4-way split gives 56 -> padded 64, and 4*64 = 256 addresses
+                # past the end of the 224-long buffer (aiecompiler 77-23426). Pinning
+                # cas_length=7 gives 224/7 = 32, already aligned, so the ports tile exactly.
+                directives=av_directives,
             )
             ctx_heads.append(ctx_h)
 
@@ -228,9 +236,11 @@ class DecomposeBatchedMatmul(AIEPass):
         graph.add_tensor(tv)
         return tv
 
-    def _make_slice(self, graph, name, source: TensorVar, start: int, extent: int) -> TensorVar:
+    def _make_slice(self, graph, name, source: TensorVar, start: int, extent: int, axis: int | None = None) -> TensorVar:
         node = OpNode(name=f'{name}_aie', op_type='slice', dialect=self._dialect(graph))
-        axis = len(source.shape) - 1  # last (feature) axis
+        if axis is None:
+            axis = len(source.shape) - 1  # last (feature) axis
+        axis = int(axis) % len(source.shape)
         out_shape = list(source.shape)
         out_shape[axis] = extent
         node.metadata.update({
@@ -267,13 +277,15 @@ class DecomposeBatchedMatmul(AIEPass):
         graph.add_node(node)
         return out
 
-    def _make_matmul(self, graph, name, lhs, rhs, out_shape, out_precision, scale) -> TensorVar:
+    def _make_matmul(self, graph, name, lhs, rhs, out_shape, out_precision, scale, directives=None) -> TensorVar:
         node = OpNode(name=f'{name}_aie', op_type='matmul', dialect=self._dialect(graph))
         node.metadata.update({
             'layer_class': 'MatMul',
             'use_bias': False,
             'input_roles': ['lhs', 'rhs'],
         })
+        if directives:
+            node.directives.update({k: dict(v) if isinstance(v, dict) else v for k, v in directives.items()})
         for t in (lhs, rhs):
             t.consumers.append(node)
             node.inputs.append(t)
@@ -302,13 +314,15 @@ class DecomposeBatchedMatmul(AIEPass):
         graph.add_node(node)
         return out
 
-    def _make_concat(self, graph, name, inputs, out_shape, out_precision) -> TensorVar:
+    def _make_concat(self, graph, name, inputs, out_shape, out_precision, axis: int | None = None) -> TensorVar:
         # op_type 'concat' is folded by FoldViewOps into a concat_view trait and
         # realized as staggered shared-buffer writers by the transport collector.
         # Intentionally NOT tagged layer_class='Concatenate' so the legacy
         # MaterializeConcatBuffers (concat_resolved) path skips it.
         node = OpNode(name=f'{name}_aie', op_type='concat', dialect=self._dialect(graph))
-        axis = len(out_shape) - 1
+        if axis is None:
+            axis = len(out_shape) - 1
+        axis = int(axis) % len(out_shape)
         node.metadata.update({
             'axis': axis,
             'concat_axis': axis,

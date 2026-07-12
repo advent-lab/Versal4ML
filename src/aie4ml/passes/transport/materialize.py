@@ -193,7 +193,7 @@ class _MemoryPlanMaterializer:
         buffer = {
             'name': name,
             'dimension': buf_dims,
-            'num_buffers': 2,
+            'num_buffers': int(getattr(self.device, 'shared_buffer_num_buffers', 2)),
             'ctype': self._buffer_ctype(entry),
             'writers': [],
             'readers': [],
@@ -231,6 +231,8 @@ class _MemoryPlanMaterializer:
                 desc['offset'][shard_dim] -= int(unit_base_dim0)
 
             source_type, source_endpoint = self._producer_endpoint_meta(entry.producer.node, entry.producer.group, p)
+            producer_name = entry.producer.node.name if entry.producer.node else 'graph input'
+            _assert_descriptor_fits(desc, buf_dims, f"writer port {int(p)} of {producer_name!r}", entry.logical_tensor)
             buffer['writers'].append(
                 {
                     'source': self._producer_endpoint(entry.producer.node, entry.producer.group, p),
@@ -263,6 +265,9 @@ class _MemoryPlanMaterializer:
                     if int(unit.count) > 1:
                         desc['boundary_dimension'] = list(buf_dims)
 
+                _assert_descriptor_fits(
+                    desc, buf_dims, f"reader port {int(i)} of {consumer.node.name!r}", entry.logical_tensor
+                )
                 buffer['readers'].append(
                     {
                         'source': f'{name}.out[{local_out}]',
@@ -514,6 +519,34 @@ class _MemoryPlanMaterializer:
 
         stem = f'buffer_{base}{suffix}'
         return stem if idx == 1 else f'{stem}_{idx}'
+
+
+def _assert_descriptor_fits(desc: Dict[str, Any], buf_dims: List[int], who: str, tensor: str) -> None:
+    """Reject a port descriptor whose DMA window addresses past the end of the buffer.
+
+    A port's window is offset + (stride * wrap) per dimension. A resolver that pads a
+    per-port slice up to a vector alignment strides by the *padded* slice, so the last
+    port can run off a buffer that was sized by the (unpadded) producer -- which
+    aiecompiler only reports far downstream as an unroutable BD repetition (77-23426).
+    Descriptors without a tile_traversal (graph IO) address one element per dim.
+    """
+    offsets = [int(x) for x in desc.get('offset', ())]
+    extents = [1] * len(offsets)
+    for item in desc.get('tile_traversal', ()) or ():
+        dim = int(item.get('dimension', -1))
+        if 0 <= dim < len(extents):
+            extents[dim] = int(item.get('stride', 1)) * int(item.get('wrap', 1))
+
+    for dim, (offset, extent) in enumerate(zip(offsets, extents)):
+        if dim >= len(buf_dims):
+            continue
+        if offset + extent > int(buf_dims[dim]):
+            raise ValueError(
+                f'{tensor}: {who} addresses [{offset}, {offset + extent}) on buffer dimension {dim}, '
+                f'which is only {int(buf_dims[dim])} long. The per-port slice is padded up to a vector '
+                f'alignment but the buffer is not, so the ports overrun it. Pad the axis to a length '
+                f'whose port split is aligned, or re-stage the producer to match.'
+            )
 
 
 def _legalize_collected_entries(ctx, state):

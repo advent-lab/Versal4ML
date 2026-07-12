@@ -130,6 +130,23 @@ def extract_layer_directives(layer, model) -> Dict[str, Any]:
     if run_on == 'pl':
         directives['run_on'] = 'pl'
 
+    # Softmax key-axis padding. The kernel reduces in vec_size (32) lanes, so the key
+    # axis is padded up to a multiple of 32; cols_valid is the logical key count and
+    # the kernel masks lanes [cols_valid, cols) out of the max and the sum. Needed to
+    # run a sequence length that is not a multiple of 32 (e.g. 197 padded to 224).
+    cols_valid_cfg = cfg(layer, 'cols_valid', None)
+    if cols_valid_cfg is not None:
+        directives['cols_valid'] = int(cols_valid_cfg)
+
+    # Elementwise staging-contract override ('outer' = ports partition the token axis,
+    # 'inner' = ports partition the feature axis). By default an op inherits its LHS
+    # producer's contract; forcing it re-stages the mismatched inputs through a memtile.
+    # Used to pin the residual Add to the token axis so the MLP row decomposition can
+    # slice its output on rows.
+    staging_contract_cfg = cfg(layer, 'staging_contract', None)
+    if staging_contract_cfg is not None:
+        directives['staging_contract'] = str(staging_contract_cfg)
+
     return directives
 
 

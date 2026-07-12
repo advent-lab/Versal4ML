@@ -3,6 +3,7 @@
 from .base import AIEPass, run_aie_passes
 from .compact_buffer_rank import CompactBufferRank
 from .decompose_batched_matmul import DecomposeBatchedMatmul
+from .decompose_mlp_rows import DecomposeMlpRows
 from .fold_apply_alpha import FoldApplyAlpha
 from .fold_bias import FoldBias
 from .fold_scale import FoldScale
@@ -20,12 +21,14 @@ from .transport import (
     LegalizeFanoutEntries,
     LegalizeMemtilePortLimits,
     MaterializeMemoryPlan,
+    PlaceSharedBuffers,
 )
 
 __all__ = [
     'AIEPass',
     'run_aie_passes',
     'DecomposeBatchedMatmul',
+    'DecomposeMlpRows',
     'FuseActivationCasts',
     'FoldApplyAlpha',
     'FoldBias',
@@ -44,4 +47,5 @@ __all__ = [
     'ClassifyTransportEntries',
     'MaterializeMemoryPlan',
     'BuildMemoryPlan',
+    'PlaceSharedBuffers',
 ]

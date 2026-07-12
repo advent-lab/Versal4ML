@@ -9,7 +9,7 @@ from ....ir import input_role, input_tensor_for_role
 from ...family_registry import FamilyResolver, family_resolver
 from ...registry import get_op_impl_registry
 from ...utils import TensorView, align_up, build_tensor_view, ceildiv
-from ...utils.io import view_shape
+from ...utils.io import view_layout, view_shape
 from ...utils.precision import (
     element_bytes,
     infer_accumulator_tag,
@@ -161,6 +161,46 @@ def _resolve_output_scale_shift(node, *, is_float: bool) -> int:
     return shift
 
 
+def _producer_buffer_extents(tensor, input_contracts) -> Dict[int, int]:
+    """Padded extent, per logical axis, of the buffer the tensor's producer allocates.
+
+    A port-split input reads its producer's buffer, whose size is the *producer's*
+    padded view -- not this node's. Returns {} when no producer contract was
+    propagated (graph input, or a producer whose staging is a pure view): the buffer
+    is then sized by this node's own padded view, so padding the axis is safe.
+
+    A producer describes only two axes (its own inner = last logical axis, outer =
+    second-to-last), so only those are reported.
+    """
+    contract = (input_contracts or {}).get(tensor.name)
+    staging = getattr(contract, 'port_staging', None) if contract is not None else None
+    desc = staging[0] if staging else None
+    if not desc or 'buffer_dimension' not in desc:
+        return {}
+    dims = [int(x) for x in desc['buffer_dimension']]
+    rank = len(tuple(tensor.shape))
+    extents: Dict[int, int] = {}
+    for axis, key in ((rank - 1, 'inner_dimension'), (rank - 2, 'outer_dimension')):
+        buffer_axis = int(desc.get(key, -1))
+        if axis >= 0 and 0 <= buffer_axis < len(dims):
+            extents[axis] = dims[buffer_axis]
+    return extents
+
+
+def _shared_axis_extent(node, tensor, input_contracts, view_axis: int) -> Optional[int]:
+    """Producer-side extent of the buffer axis this node's view axis `view_axis` reads."""
+    extents = _producer_buffer_extents(tensor, input_contracts)
+    if not extents:
+        return None
+    rank = len(tuple(tensor.shape))
+    index = rank + view_axis if view_axis < 0 else view_axis
+    if not 0 <= index < rank:
+        return None
+    perm = view_layout(node, tensor, 'inputs').get('perm')
+    logical_axis = int(perm[index]) if perm is not None else index
+    return extents.get(logical_axis)
+
+
 def _parallelism_candidate(
     *,
     op_type: str,
@@ -175,6 +215,8 @@ def _parallelism_candidate(
     full_outer: int,
     cas_num: int,
     cas_length: int,
+    inner_lhs_extents: frozenset = frozenset(),
+    inner_rhs_extents: frozenset = frozenset(),
 ) -> Optional[MatmulTiling]:
     tile_inner_rhs_raw = (out_shape + cas_num - 1) // cas_num if cas_num else out_shape
     tile_inner_lhs_raw = (in_shape + cas_length - 1) // cas_length if cas_length else in_shape
@@ -184,6 +226,18 @@ def _parallelism_candidate(
 
     tile_inner_rhs = align_up(tile_inner_rhs_raw, rhs_align)
     tile_inner_lhs = align_up(tile_inner_lhs_raw, lhs_align)
+
+    # Port p of a split axis is addressed at p * tile_inner using the *aligned* slice as
+    # its stride, so the ports span cas * tile_inner. On an axis whose buffer belongs to
+    # a producer, that must land exactly on the producer's buffer: a raw slice that pads
+    # up (e.g. in_shape=224, cas=4 -> 56 pads to 64) makes the last port read past the
+    # end of the buffer (aiecompiler 77-23426). Reject those splits so the search falls
+    # back to one that tiles the axis exactly.
+    if any(tile_inner_lhs * cas_length != extent for extent in inner_lhs_extents):
+        return None
+    if any(tile_inner_rhs * cas_num != extent for extent in inner_rhs_extents):
+        return None
+
     bank_usage = _tile_bank_usage(
         op_type=op_type,
         device=device,
@@ -208,13 +262,26 @@ def _parallelism_candidate(
 
 
 def _resolve_parallelism(
-    node, device, microtiling: MatmulMicrotileConfig, precision: Dict[str, AIEDataType]
+    node, device, microtiling: MatmulMicrotileConfig, precision: Dict[str, AIEDataType], directives=None
 ) -> MatmulTiling:
     lhs_tensor = input_tensor_for_role(node, 'lhs')
+    rhs_tensor = input_tensor_for_role(node, 'rhs')
     lhs_shape = view_shape(node, lhs_tensor, 'inputs')
     in_shape = lhs_shape[-1]
     out_shape = view_shape(node, node.outputs[0], 'outputs')[-1]
     parallel_cfg = node.directives.get('parallelism', {}) or {}
+
+    # Extents of the producer-owned buffers the split axes read (see _parallelism_candidate).
+    # K is the LHS inner axis and, for a runtime RHS, also the RHS outer axis; N is the
+    # runtime RHS inner axis. A parameter RHS is packed per core, so it owns no buffer.
+    contracts = (directives or {}).get('input_contracts', {})
+    inner_lhs_extents = {_shared_axis_extent(node, lhs_tensor, contracts, -1)}
+    inner_rhs_extents = set()
+    if not rhs_tensor.is_parameter:
+        inner_lhs_extents.add(_shared_axis_extent(node, rhs_tensor, contracts, -2))
+        inner_rhs_extents.add(_shared_axis_extent(node, rhs_tensor, contracts, -1))
+    inner_lhs_extents = frozenset(x for x in inner_lhs_extents if x)
+    inner_rhs_extents = frozenset(x for x in inner_rhs_extents if x)
     user_num_chains = parallel_cfg.get('cas_num')
     user_cas_length = parallel_cfg.get('cas_length')
     target_parallel_factor = parallel_cfg.get('parallel_factor')
@@ -246,6 +313,8 @@ def _resolve_parallelism(
             full_outer=int(full_outer),
             cas_num=int(cas_num),
             cas_length=int(cas_length),
+            inner_lhs_extents=inner_lhs_extents,
+            inner_rhs_extents=inner_rhs_extents,
         )
 
     if user_num_chains and user_cas_length:
@@ -319,7 +388,16 @@ def _resolve_parallelism(
                 best = (score, tiling)
 
     if best is None:
-        raise ValueError(f'{node.name}: no valid parallelism fits tile memory.')
+        detail = ''
+        if inner_lhs_extents or inner_rhs_extents:
+            detail = (
+                f' Every split that fits a bank pads its per-port slice past the producer buffer '
+                f'(K must be tiled exactly into {sorted(inner_lhs_extents) or "-"}, '
+                f'N into {sorted(inner_rhs_extents) or "-"}, in slices aligned to '
+                f'{lhs_align}/{rhs_align}). Pad the shared axis up to a length whose split is '
+                'aligned, or re-stage the producer.'
+            )
+        raise ValueError(f'{node.name}: no valid parallelism fits tile memory.{detail}')
     return best[1]
 
 
@@ -416,6 +494,50 @@ class DenseFamilyResolver(FamilyResolver):
 
     def validate_structure(self, node, _device) -> None:
         _validate_matmul_family_rank_contract(node)
+        io_route = dict((directives or {}).get('io_route', {}))
+        precision = _resolve_numeric(node, device)
+        microtiling = _resolve_tile_cfg(node, device, precision['lhs'], precision['rhs'])
+        tiling = _resolve_parallelism(node, device, microtiling, precision, directives)
+        io_views = _build_io_views(node, microtiling, tiling)
+
+        lhs_tensor = input_tensor_for_role(node, 'lhs')
+        rhs_tensor = input_tensor_for_role(node, 'rhs')
+        lhs_perm = io_views[lhs_tensor.name].perm
+        is_float = isinstance(lhs_tensor.precision, FloatIntent)
+
+        shift = (
+            0
+            if is_float
+            else resolve_accumulator_output_shift(lhs_tensor.precision, node.outputs[0].precision, rhs_tensor.precision)
+        )
+        shift += _resolve_output_scale_shift(node, is_float=is_float)
+
+        fused_act = node.traits.get('fused_activation')
+        use_relu = ((fused_act.data.get('activation') if fused_act else '') or '').lower() == 'relu'
+
+        return DenseConfig(
+            precision=precision,
+            parallelism=MatmulParallelismConfig(
+                cas_length=tiling.cas_length,
+                cas_num=tiling.cas_num,
+            ),
+            microtiling=microtiling,
+            io_views=io_views,
+            io_route=io_route,
+            shift=shift,
+            accumulator_tag='accfloat'
+            if is_float
+            else infer_accumulator_tag(device, precision['lhs'], precision['rhs'], precision.get('acc')),
+            rounding_mode='conv_even' if is_float else aie_rounding_token(precision['output']),
+            flags=DenseFlags(
+                use_relu=use_relu,
+                transpose_lhs=bool(lhs_perm is not None and lhs_perm[-1] != (len(lhs_perm) - 1)),
+                use_bias=bool(node.metadata.get('use_bias')),
+            ),
+        )
+
+    def select_variant(self, config: DenseConfig, generation: str):
+        return _select_variant(self.op_type, config, generation)
 
 
 @family_resolver('matmul')
@@ -430,3 +552,44 @@ class MatmulFamilyResolver(FamilyResolver):
                 f'{node.name}: matmul.v1 requires a runtime RHS tensor. Constant RHS MatMul must lower to dense, '
                 'parallel rank-2 MatMul ops, or a static/batched matmul variant.'
             )
+        io_route = dict((directives or {}).get('io_route', {}))
+        precision = _resolve_numeric(node, device)
+        microtiling = _resolve_tile_cfg(node, device, precision['lhs'], precision['rhs'])
+        tiling = _resolve_parallelism(node, device, microtiling, precision, directives)
+        io_views = _build_io_views(node, microtiling, tiling)
+
+        lhs_tensor = input_tensor_for_role(node, 'lhs')
+        rhs_tensor = input_tensor_for_role(node, 'rhs')
+        lhs_perm = io_views[lhs_tensor.name].perm
+        rhs_perm = io_views[rhs_tensor.name].perm
+        is_float = isinstance(rhs_tensor.precision, FloatIntent)
+
+        shift = (
+            0
+            if is_float
+            else resolve_accumulator_output_shift(lhs_tensor.precision, node.outputs[0].precision, rhs_tensor.precision)
+        )
+        shift += _resolve_output_scale_shift(node, is_float=is_float)
+
+        return MatmulConfig(
+            precision=precision,
+            parallelism=MatmulParallelismConfig(
+                cas_length=tiling.cas_length,
+                cas_num=tiling.cas_num,
+            ),
+            microtiling=microtiling,
+            io_views=io_views,
+            io_route=io_route,
+            shift=shift,
+            accumulator_tag='accfloat'
+            if is_float
+            else infer_accumulator_tag(device, precision['lhs'], precision['rhs'], precision.get('acc')),
+            rounding_mode='conv_even' if is_float else aie_rounding_token(precision['output']),
+            flags=MatmulFlags(
+                transpose_lhs=bool(lhs_perm is not None and lhs_perm[-1] != (len(lhs_perm) - 1)),
+                transpose_rhs=bool(rhs_perm is not None and rhs_perm[-1] != (len(rhs_perm) - 1)),
+            ),
+        )
+
+    def select_variant(self, config: MatmulConfig, generation: str):
+        return _select_variant(self.op_type, config, generation)

@@ -1025,11 +1025,42 @@ def _bnb_place_graph(
     dfs(dict(preplaced))
 
     if len(best) != len(graph.specs):
+        reason = _infeasibility_reason(graph, W, H)
         if budget_exhausted:
-            raise PlacementInfeasibleError(f'No feasible placement found within search budget ({max_states} states).')
-        raise PlacementInfeasibleError('No feasible placement found for the given graph and device.')
+            raise PlacementInfeasibleError(
+                f'No feasible placement found within search budget ({max_states} states).{reason}'
+            )
+        raise PlacementInfeasibleError(f'No feasible placement found for the given graph and device.{reason}')
 
     return best
+
+
+def _infeasibility_reason(graph: GraphSpec, W: int, H: int) -> str:
+    """Say whether the array is simply too small, or the search merely gave up.
+
+    Without this, a graph that cannot possibly fit and one that just exhausted the
+    state budget report the same message, and the only way to tell them apart is to
+    re-run with a bigger budget.
+    """
+    cells = sum(int(s.rect.w) * int(s.rect.h) for s in graph.specs.values())
+    columns = sum(int(s.rect.w) + int(s.rect.keepout_left) + int(s.rect.keepout_right) for s in graph.specs.values())
+    too_wide = sorted(
+        (s.name for s in graph.specs.values() if int(s.rect.w) > W or int(s.rect.h) > H),
+    )
+    detail = (
+        f' Demand: {len(graph.specs)} kernels, {cells} cores '
+        f'({columns} core-columns incl. keepout) on a {W}x{H} grid = {W * H} cores.'
+    )
+    if too_wide:
+        detail += f' These kernels do not fit the grid at all: {", ".join(too_wide[:5])}.'
+    elif cells > W * H:
+        detail += ' The graph cannot fit at any placement: reduce cascade widths or the sequence length.'
+    else:
+        detail += (
+            ' The graph fits on area, so this is a search failure: raise max_states, or widen the array '
+            'with a lower column_start.'
+        )
+    return detail
 
 
 def _place_graph_with_fallback(
@@ -1231,7 +1262,7 @@ class PlaceKernels(AIEPass):
         lam: float = 1.0,
         mu: float = 0.05,
         candidate_limit: Optional[int] = 64,
-        max_states: Optional[int] = 50000,
+        max_states: Optional[int] = 400000,
         low_row_weight: float = 0.05,
         rightward_progress_weight: float = 0.25,
     ):
@@ -1249,10 +1280,14 @@ class PlaceKernels(AIEPass):
         ctx = get_backend_context(model_or_ctx)
         device = ctx.device
 
-        W = int(device.columns)
-        H = int(device.rows)
+        # Usable compute width is columns MINUS the reserved left columns: final
+        # placements are shifted right by col_offset (col = x + col_offset), so a
+        # grid of full `columns` width would let an op land at col >= columns and
+        # spill off the physical array (aiecompiler bounding box (0,0)-(cols-1,rows-1)).
         col_offset = int(device.column_start)
         row_offset = int(device.row_start)
+        W = int(device.columns) - col_offset
+        H = int(device.rows) - row_offset
 
         graph = _build_graph(ctx, col_offset, row_offset)
         if not graph.specs:

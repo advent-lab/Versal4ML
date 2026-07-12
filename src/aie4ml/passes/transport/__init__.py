@@ -1,6 +1,7 @@
 """Transport planning, legalization, and physical materialization."""
 
 from .classify import ClassifyTransportEntries
+from .collocation import PlaceSharedBuffers
 from .fanout import LegalizeFanoutEntries
 from .materialize import BuildMemoryPlan, CollectMemoryEntries, MaterializeMemoryPlan
 from .memtile import LegalizeMemtilePortLimits
@@ -17,6 +18,7 @@ __all__ = [
     'LegalizeFanoutEntries',
     'LegalizeMemtilePortLimits',
     'MaterializeMemoryPlan',
+    'PlaceSharedBuffers',
     'TransportDecision',
     'TransportUnit',
 ]
