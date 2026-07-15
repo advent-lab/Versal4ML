@@ -190,8 +190,16 @@ def _stream_words_512(batch: int, feat: int, elem_bytes: int, n_streams: int, di
     return total_bytes // (_DDR_WORD_BYTES * int(n_streams))
 
 
-def _kernel_entry(name: str, template_dir: str) -> Dict[str, str]:
-    """One PL kernel for the writer (which templates to render) and the Makefile (.xo)."""
+def _kernel_entry(name: str, template_dir: str, context: Dict[str, Any] | None = None, template_base: str | None = None) -> Dict[str, Any]:
+    """One PL kernel for the writer (which templates to render) and the Makefile (.xo).
+
+    ``context`` holds per-kernel template overrides merged over the shared ``system_io`` bag
+    at render time (e.g. an mm2s mover's own ``n_streams`` / ``kernel_name``). ``template_base``
+    lets several CUs share ONE template file: the N input movers all render the single
+    parameterized ``mm2s.{cpp,cfg}.jinja`` to distinct ``mm2s`` / ``mm2s_2`` / ``mm2s_3`` ...
+    outputs. Defaults to ``name`` (one template file per kernel).
+    """
+    base = template_base or name
     return {
         'name': name,
         'cpp_template': f'{template_dir}/{name}.cpp.jinja',
@@ -294,6 +302,7 @@ def build_pl_plan(
         sc += [f'ai_engine_0.PLIO_ofm_{p}:{ofm_k}.s_in_{i}' for i, p in enumerate(model_ofm_ports)]
         host = {'timing_kernel': None, 'cycles': []}
         if enable_pl_timing:
+            ifm_k = ifm_movers[0]
             timer = 'tick_gen'
             kernels.append(_kernel_entry(timer, _DEPLOYMENT_TEMPLATE_DIR))
             nk.append(f'{timer}:1:{timer}')
@@ -554,7 +563,10 @@ def _check_storage_width(port, tile) -> None:
 
 
 def pack_host_data(model_or_ctx, X=None):
-    """Return (ifm_packed, ofm_size_words) for one iteration, in the data mover DDR layout.
+    """Return (ifm_packed, ifm_packed_ports, ofm_size_words) for one iteration, in the data mover
+    DDR layout. ``ifm_packed`` is the combined round-robin buffer (benchmark's single mover);
+    ``ifm_packed_ports`` is one contiguous buffer per PLIO input port (memory_stream's per-port
+    movers each read one).
 
     Packs the quantized graph input into the DDR layout the host replays, and reports the
     output size (in 32-bit words) the host needs to size its output buffer. Both are
@@ -595,12 +607,14 @@ def pack_host_data(model_or_ctx, X=None):
         _check_storage_width(p, tile)
         in_tiles.append(tile)
     ifm_packed = _pack_ports_to_ddr(in_tiles, len(in_ports))
+    # Per-PLIO-port buffers: memory_stream instantiates one single-stream mm2s mover per input PLIO port, each reading its own DDR buffer
+    ifm_packed_ports = [_pack_ports_to_ddr([tile], 1) for tile in in_tiles]
 
     out_total_bytes = int(np.prod(out_port0.numpy_boundary_shape)) * (int(out_port0.dtype.width) // 8)
     if out_total_bytes % 4 != 0:
         raise NotImplementedError(f'graph output is {out_total_bytes} B, not a multiple of 4 B (uint32 host buffer).')
     ofm_size_words = out_total_bytes // 4
-    return ifm_packed, ofm_size_words
+    return ifm_packed, ifm_packed_ports, ofm_size_words
 
 
 def host_data_context(model_or_ctx, X=None) -> Dict[str, Any]:
@@ -610,9 +624,21 @@ def host_data_context(model_or_ctx, X=None) -> Dict[str, Any]:
     Python only prepares the values (masked to uint32); the writer renders
     ``templates/firmware/host/data.h.jinja``.
     """
-    ifm_packed, ofm_size_words = pack_host_data(model_or_ctx, X)
+    ifm_packed, ifm_packed_ports, ofm_size_words = pack_host_data(model_or_ctx, X)
+    ifm_ports = []
+    for i, arr in enumerate(ifm_packed_ports):
+        port = {
+            'index': i,
+            'data': [],
+            'size_words': int(len(arr))
+        }
+        for v in arr:
+            port['data'].append(int(v) & 0xFFFFFFFF)
+        ifm_ports.append(port)
     return {
         'ifm_packed': [int(v) & 0xFFFFFFFF for v in ifm_packed],
         'ifm_size_words': int(len(ifm_packed)),
+        # Per-PLIO-port buffers (memory_stream's per-port mm2s movers each read one)
+        'ifm_ports': ifm_ports,
         'ofm_size_words': int(ofm_size_words),
     }
