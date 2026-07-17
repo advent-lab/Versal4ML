@@ -195,8 +195,11 @@ class AIEProjectEmitter:
         # under pl/ or pl/deployment/, but always render to pl/<name>.{cpp,cfg}.
         for kernel in system_io['pl_plan']['kernels']:
             name = kernel['name']
-            self._render_template(env, kernel['cpp_template'], output_dir / 'pl' / f'{name}.cpp', system_io)
-            self._render_template(env, kernel['cfg_template'], output_dir / 'pl' / f'{name}.cfg', system_io)
+            # The data movers read the shared system_io bag. A PL COMPUTE kernel (an offloaded
+            # layer) is per-cut, so it carries its own template_vars, which take precedence.
+            kernel_ctx = {**system_io, **kernel.get('template_vars', {})}
+            self._render_template(env, kernel['cpp_template'], output_dir / 'pl' / f'{name}.cpp', kernel_ctx)
+            self._render_template(env, kernel['cfg_template'], output_dir / 'pl' / f'{name}.cfg', kernel_ctx)
 
         self._render_template(env, 'system.cfg.jinja', output_dir / 'system.cfg', system_io)
         self._render_template(env, 'host/host.cpp.jinja', output_dir / 'host' / 'host.cpp', system_io)

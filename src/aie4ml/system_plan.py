@@ -18,6 +18,7 @@ import numpy as np
 
 from .ir import get_backend_context
 from .passes.utils import sanitize_identifier
+from .pl_offload import resolve_pl_offload
 
 # Bytes in one 512-bit DDR/AXI word -- the unit the PL data mover transfers.
 # This is a transport constant (matches the kernel's ap_uint<512> m_axi word); it is
@@ -138,17 +139,15 @@ def emits_system(model_or_ctx) -> bool:
     return str(ctx.aie_config.get('Target', 'aie')).lower() == 'hardware'
 
 
-def _single_io_feat(ports_map: Dict[str, Any], direction: str, batch: int):
-    """Return (per-sample feature count, element bytes) for a single graph IO tensor.
-
+def _io_feat(ports: List[Any], tensor: str, direction: str, batch: int):
+    """Return (per-sample feature count, element bytes) for one graph IO tensor.
     Supports exactly one graph input and one graph output (multiple graph I/O tensors are
     not yet supported).
     """
-    tensors = list(ports_map)
-    port0 = ports_map[tensors[0]][0]
+    port0 = ports[0]
     total = int(math.prod(port0.numpy_boundary_shape))
     if total % int(batch) != 0:
-        raise RuntimeError(f'graph {direction} {tensors[0]!r}: element count {total} is not divisible by batch {batch}.')
+        raise RuntimeError(f'graph {direction} {tensor!r}: element count {total} is not divisible by batch {batch}.')
     return total // int(batch), int(port0.dtype.width) // 8
 
 
@@ -172,7 +171,31 @@ def _kernel_entry(name: str, template_dir: str) -> Dict[str, str]:
     }
 
 
-def build_pl_plan(mode: str, n_ifm: int, n_ofm: int, enable_pl_timing: bool) -> Dict[str, Any]:
+def _compute_kernel_entry(spec) -> Dict[str, Any]:
+    """One PL COMPUTE kernel (an offloaded layer) for the writer + Makefile.
+    """
+    return {
+        'name': spec.name,
+        'cpp_template': spec.cpp_template,
+        'cfg_template': spec.cfg_template,
+        'template_vars': {
+            'kernel_name': spec.name,
+            'source_layer': spec.source_layer,
+            'n_in': spec.n_in,
+            'n_out': spec.n_out,
+            'beats_per_iter': spec.beats_per_iter,
+        },
+    }
+
+
+def build_pl_plan(
+    mode: str,
+    *,
+    model_ifm_ports: List[int],
+    model_ofm_ports: List[int],
+    pl_kernels: List[Any] = (),
+    enable_pl_timing: bool,
+) -> Dict[str, Any]:
     """Describe the PL data path for a given ``PLDataMoverMode``: which kernels to emit,
     the v++ linker connectivity (``nk=`` / ``sc=``), and the host's timing wiring.
 
@@ -180,7 +203,12 @@ def build_pl_plan(mode: str, n_ifm: int, n_ofm: int, enable_pl_timing: bool) -> 
       * the writer            -> ``plan['kernels']`` (which .cpp/.cfg templates to render),
       * ``Makefile.jinja``    -> kernel ``.xo`` list + per-kernel build,
       * ``system.cfg.jinja``  -> ``plan['nk']`` / ``plan['sc']`` connectivity,
-      * ``host.cpp.jinja``    -> ``plan['host']`` (timing CU + ``cycles_*`` register names).
+      * ``host.cpp.jinja``    -> ``plan['host']`` (timing CU, ``cycles_*`` regs, compute CUs).
+
+    Ports are passed as EXPLICIT lists, not counts. When a layer is offloaded to the PL, the movers
+    no longer own PLIO_ifm_0..n-1: the cut takes some of that numbering (in tutorial_4 mm2s gets
+    ifm 0-3 while the cut gets ifm 4-5, and the model output sits on ofm 2 *after* the cut's ofm
+    0-1). ``pl_offload.resolve_pl_offload`` computes the partition; this function only wires it.
 
     Modes:
       ``benchmark``     single combined ``ddr_pl_aie_datamover`` CU (today's design);
@@ -189,8 +217,16 @@ def build_pl_plan(mode: str, n_ifm: int, n_ofm: int, enable_pl_timing: bool) -> 
                         independent ``ap_start``, so one timer gives a common time base);
       ``external_stream`` on-chip HLS ``traffic_gen`` source -> AIE -> ``s2mm`` (a
                         synthesizable stand-in for an external AXI producer); PL timing off.
+
+    ``pl_kernels`` (PLKernelSpec) are the offloaded layers; only ``memory_stream`` supports them.
     """
     mode = str(mode).lower()
+    pl_kernels = list(pl_kernels or [])
+    if pl_kernels and mode != 'memory_stream':
+        # ExcisePLNodes already rejects this; re-checked here so a direct caller cannot mis-wire.
+        raise NotImplementedError(
+            f"PL layer offload requires PLDataMoverMode='memory_stream', got {mode!r}."
+        )
 
     if mode == 'benchmark':
         # Benchmark is a cycle-accurate measurement harness -- the PL timers are its
@@ -200,8 +236,8 @@ def build_pl_plan(mode: str, n_ifm: int, n_ofm: int, enable_pl_timing: bool) -> 
                   "(overriding EnablePLTiming=False).")
             enable_pl_timing = True
         name = _BENCHMARK_KERNEL
-        sc = [f'{name}.s_out_{s}:ai_engine_0.PLIO_ifm_{s}' for s in range(n_ifm)]
-        sc += [f'ai_engine_0.PLIO_ofm_{s}:{name}.s_in_{s}' for s in range(n_ofm)]
+        sc = [f'{name}.s_out_{i}:ai_engine_0.PLIO_ifm_{p}' for i, p in enumerate(model_ifm_ports)]
+        sc += [f'ai_engine_0.PLIO_ofm_{p}:{name}.s_in_{i}' for i, p in enumerate(model_ofm_ports)]
         # The combined CU owns tick_gen internally; the host reads its 7 cycles_* regs.
         return {
             'mode': mode,
@@ -221,8 +257,8 @@ def build_pl_plan(mode: str, n_ifm: int, n_ofm: int, enable_pl_timing: bool) -> 
         kernels = [_kernel_entry(ifm_k, _DEPLOYMENT_TEMPLATE_DIR),
                    _kernel_entry(ofm_k, _DEPLOYMENT_TEMPLATE_DIR)]
         nk = [f'{ifm_k}:1:{ifm_k}', f'{ofm_k}:1:{ofm_k}']
-        sc = [f'{ifm_k}.s_out_{s}:ai_engine_0.PLIO_ifm_{s}' for s in range(n_ifm)]
-        sc += [f'ai_engine_0.PLIO_ofm_{s}:{ofm_k}.s_in_{s}' for s in range(n_ofm)]
+        sc = [f'{ifm_k}.s_out_{i}:ai_engine_0.PLIO_ifm_{p}' for i, p in enumerate(model_ifm_ports)]
+        sc += [f'ai_engine_0.PLIO_ofm_{p}:{ofm_k}.s_in_{i}' for i, p in enumerate(model_ofm_ports)]
         host = {'timing_kernel': None, 'cycles': []}
         if enable_pl_timing:
             timer = 'tick_gen'
@@ -238,6 +274,19 @@ def build_pl_plan(mode: str, n_ifm: int, n_ofm: int, enable_pl_timing: bool) -> 
             ]
             host = {'timing_kernel': timer,
                     'cycles': ['first_send', 'last_send', 'first_recv', 'last_recv', 'total']}
+
+        for spec in pl_kernels:
+            kernels.append(_compute_kernel_entry(spec))
+            nk.append(f'{spec.name}:1:{spec.name}')
+            sc += [f'ai_engine_0.PLIO_ofm_{p}:{spec.name}.s_in_{i}'
+                   for i, p in enumerate(spec.cut_out_ports)]
+            sc += [f'{spec.name}.s_out_{i}:ai_engine_0.PLIO_ifm_{p}'
+                   for i, p in enumerate(spec.cut_in_ports)]
+        host['compute_kernels'] = [
+            {'name': s.name, 'n_in': s.n_in, 'n_out': s.n_out, 'source_layer': s.source_layer}
+            for s in pl_kernels
+        ]
+
         return {'mode': mode, 'enable_pl_timing': enable_pl_timing,
                 'kernels': kernels, 'nk': nk, 'sc': sc, 'host': host}
 
@@ -259,8 +308,8 @@ def build_pl_plan(mode: str, n_ifm: int, n_ofm: int, enable_pl_timing: bool) -> 
         kernels = [_kernel_entry(src_k, _DEPLOYMENT_TEMPLATE_DIR),
                    _kernel_entry(ofm_k, _DEPLOYMENT_TEMPLATE_DIR)]
         nk = [f'{src_k}:1:{src_k}', f'{ofm_k}:1:{ofm_k}']
-        sc = [f'{src_k}.s_out_{s}:ai_engine_0.PLIO_ifm_{s}' for s in range(n_ifm)]
-        sc += [f'ai_engine_0.PLIO_ofm_{s}:{ofm_k}.s_in_{s}' for s in range(n_ofm)]
+        sc = [f'{src_k}.s_out_{i}:ai_engine_0.PLIO_ifm_{p}' for i, p in enumerate(model_ifm_ports)]
+        sc += [f'ai_engine_0.PLIO_ofm_{p}:{ofm_k}.s_in_{i}' for i, p in enumerate(model_ofm_ports)]
         return {'mode': mode, 'enable_pl_timing': enable_pl_timing,
                 'kernels': kernels, 'nk': nk, 'sc': sc,
                 'host': {'timing_kernel': None, 'cycles': []}}
@@ -283,21 +332,19 @@ def build_system_io(model_or_ctx) -> Dict[str, Any]:
         raise RuntimeError('build_system_io requires a materialized physical plan; run the pipeline first.')
 
     layout = build_io_layout(ctx)
-    n_ifm = int(plan['graph_input_count'])
-    n_ofm = int(plan['graph_output_count'])
     batch = int(ctx.aie_config['BatchSize'])
-    if len(layout.inputs) != 1 or len(layout.outputs) != 1:
-        raise RuntimeError(
-            f'system I/O plan supports a single graph tensor; '
-            f'got {len(layout.inputs)} and ({layout.outputs}). Multiple graph are not yet supported.'
-        )
 
-    in_feat, in_bytes = _single_io_feat(layout.inputs, 'input', batch)
-    out_feat, out_bytes = _single_io_feat(layout.outputs, 'output', batch)
-    # Per-PLIO-tile feature slices come from the GRAPH BOUNDARY ports -- the single graph
-    # input and single graph output (already validated to be 1 each above). 
-    gin_port = next(iter(layout.inputs.values()))[0]  
-    gout_port = next(iter(layout.outputs.values()))[0]
+    # Partition the PLIO ports into the MODEL boundary (what the DDR movers own) and the PL cuts
+    boundary = resolve_pl_offload(ctx, layout)
+    in_ports = layout.inputs[boundary.model_input_tensor]
+    out_ports = layout.outputs[boundary.model_output_tensor]
+    n_ifm = len(boundary.model_ifm_ports)
+    n_ofm = len(boundary.model_ofm_ports)
+
+    in_feat, in_bytes = _io_feat(in_ports, boundary.model_input_tensor, 'input', batch)
+    out_feat, out_bytes = _io_feat(out_ports, boundary.model_output_tensor, 'output', batch)
+    # Per-PLIO-tile feature slices come from the MODEL boundary ports.
+    gin_port, gout_port = in_ports[0], out_ports[0]
     in_feat_slice = gin_port.tiling_dimension[gin_port.slice_dimension]
     out_feat_slice = gout_port.tiling_dimension[gout_port.slice_dimension]
 
@@ -354,8 +401,13 @@ def build_system_io(model_or_ctx) -> Dict[str, Any]:
     # PL data-path style (benchmark single CU vs split deployment movers). 
     # Resolve the mode FIRST -- the on-chip budget below is mode-specific. 
     pl_data_mover_mode = str(ctx.aie_config.get('PLDataMoverMode', 'benchmark')).lower()
-    pl_plan = build_pl_plan(pl_data_mover_mode, n_ifm, n_ofm,
-                            bool(ctx.aie_config.get('EnablePLTiming', True)))
+    pl_plan = build_pl_plan(
+        pl_data_mover_mode,
+        model_ifm_ports=boundary.model_ifm_ports,
+        model_ofm_ports=boundary.model_ofm_ports,
+        pl_kernels=boundary.kernels,
+        enable_pl_timing=bool(ctx.aie_config.get('EnablePLTiming', True)),
+    )
     enable_pl_timing = pl_plan['enable_pl_timing']
 
     # On-chip budget is mode-specific, but BOTH count in BLOCKS -- the buffers are 512-bit
@@ -477,20 +529,30 @@ def pack_host_data(model_or_ctx, X=None):
     of that are packed -- the same storage-dtype contract the weights path uses. n-D
     boundaries are handled via the full ``numpy_boundary_shape``.
     """
-    from .simulation import _extract_port_tile, build_io_layout, prepare_inputs
+    from .simulation import IOLayout, _extract_port_tile, build_io_layout, prepare_inputs
 
     ctx = get_backend_context(model_or_ctx)
     layout = build_io_layout(ctx)
-    in_tensor = next(iter(layout.inputs))
+    # Select the MODEL boundary explicitly: with a PL cut there are two input and two output
+    # tensors, and iteration order would otherwise pack the cut tensor instead of the model's.
+    bplan = resolve_pl_offload(ctx, layout)
+    in_tensor = bplan.model_input_tensor
     in_ports = layout.inputs[in_tensor]
-    out_port0 = layout.outputs[next(iter(layout.outputs))][0]
+    out_port0 = layout.outputs[bplan.model_output_tensor][0]
+
+    # prepare_inputs() prepares EVERY tensor in the layout it is handed. The cut tensors are graph
+    # inputs too, but the PL kernel drives them -- not the host -- so give it a model-only view.
+    model_layout = IOLayout(
+        inputs={in_tensor: in_ports},
+        outputs={bplan.model_output_tensor: layout.outputs[bplan.model_output_tensor]},
+    )
 
     boundary = in_ports[0].numpy_boundary_shape  # full n-D shape; no (batch, feat) assumption
 
     if X is None:
         X = np.random.default_rng(0).random(boundary, dtype=np.float64) * 2.0 - 1.0
 
-    prepared = prepare_inputs(layout, X, iterations=1, quantize=True)[in_tensor]  # (1, *boundary)
+    prepared = prepare_inputs(model_layout, X, iterations=1, quantize=True)[in_tensor]  # (1, *boundary)
     in_tiles = []
     for p in in_ports:
         tile = _extract_port_tile(prepared, p)[0]  # this port's slice, storage dtype, n-D
