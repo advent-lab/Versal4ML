@@ -252,34 +252,40 @@ def _write_physical_section(out: IO, ctx) -> None:
     out.write('\n')
 
 
+def _endpoint_name(endpoint) -> str:
+    """Name an EdgeEntry Endpoint without stringifying it.
+
+    An Endpoint holds an OpNode, whose repr reaches its TensorVars, whose reprs reach
+    THEIR producer/consumer OpNodes -- so str(endpoint) serializes the transitive
+    closure of the graph. Once per entry that is gigabytes of dump and hours of wall
+    clock. Only ever read named fields off these dataclasses.
+    """
+    if endpoint is None:
+        return 'None'
+    node = getattr(endpoint, 'node', None)
+    return node.name if node is not None else 'graph_input'
+
+
 def _write_memory_entry(out: IO, entry) -> None:
-    """Write a single memory plan entry."""
-    tensor = getattr(entry, 'tensor', '?')
+    """Write a single memory plan entry (see EdgeEntry in passes/transport/model.py)."""
     producer = getattr(entry, 'producer', None)
-    producer_name = producer.name if producer and hasattr(producer, 'name') else str(producer)
-    producer_ports = getattr(entry, 'producer_ports', '?')
-    topology = getattr(entry, 'topology_kind', None)
-    realization = getattr(entry, 'realization_kind', None)
-    graph_output = getattr(entry, 'graph_output', False)
+    unit = getattr(entry, 'unit', None)
+    decision = getattr(entry, 'decision', None)
 
-    consumers = getattr(entry, 'consumers', [])
-    consumer_names = []
-    for c in consumers:
-        if hasattr(c, 'consumer') and hasattr(c.consumer, 'name'):
-            consumer_names.append(c.consumer.name)
-        else:
-            consumer_names.append(str(c))
+    parts = [f'  {getattr(entry, "logical_tensor", "?"):<24s}']
+    parts.append(f'producer={_endpoint_name(producer)}({int(getattr(entry, "producer_port_count", 0))}p)')
 
-    parts = [f'  {tensor:<24s}']
-    parts.append(f'producer={producer_name}({producer_ports}p)')
-    if consumer_names:
-        parts.append(f'consumers={consumer_names}')
-    if graph_output:
+    consumers = [_endpoint_name(getattr(c, 'consumer', None)) for c in getattr(entry, 'consumers', ())]
+    if consumers:
+        parts.append(f'consumers={consumers}')
+    if getattr(entry, 'graph_output', False):
         parts.append('[graph_output]')
-    if topology:
-        parts.append(f'topology={topology}')
-    if realization:
-        parts.append(f'realization={realization}')
+    if getattr(entry, 'graph_input', None) is not None:
+        parts.append('[graph_input]')
+    if decision is not None:
+        parts.append(f'realization={decision.realization}')
+    if unit is not None:
+        parts.append(f'unit={unit.index + 1}/{unit.count} ports={list(unit.producer_ports)}->{list(unit.consumer_ports)}')
     out.write('  '.join(parts) + '\n')
 
 

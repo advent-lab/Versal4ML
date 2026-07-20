@@ -10,7 +10,7 @@ from ...utils import ParallelismConfig, TensorView
 class LayerNormConfig:
     """Resolved configuration for a fully-integer LayerNorm.
 
-    cols must be a power of two and a multiple of vec_size;
+    cols must be a multiple of vec_size;
     outer extent must be exactly partitionable across cas_num kernels.
     """
 

@@ -195,10 +195,13 @@ class LowerToAieIr(ModelOptimizerPass):
             meta['softmax_axis'] = int(axis) if axis is not None else -1
 
         if layer.class_name == 'Concatenate':
-            meta['input_roles'] = ['in1', 'in2']
+            n_inputs = len(layer.inputs) if getattr(layer, 'inputs', None) else 2
+            meta['input_roles'] = [f'in{i}' for i in range(n_inputs)]
             axis = layer.get_attr('axis')
-            meta['concat_axis'] = int(axis) if axis is not None else -1
-            meta['n_inputs'] = 2
+            axis = int(axis) if axis is not None else -1
+            meta['axis'] = axis            # FoldViewOps._fold_concat reads 'axis'
+            meta['concat_axis'] = axis
+            meta['n_inputs'] = n_inputs
 
         if layer.class_name == 'Transpose':
             meta['input_roles'] = ['lhs']
@@ -262,6 +265,11 @@ class LowerToAieIr(ModelOptimizerPass):
         if is_pointwise_dense(layer):
             meta['source_class'] = layer.class_name
             meta['layer_class'] = 'Dense'
+        if layer.class_name == 'Concatenate':
+            # Route to the zero-copy concat_view path (FoldViewOps), not the legacy
+            # MaterializeConcatBuffers path which keys off layer_class == 'Concatenate'
+            # and expects concat_resolved metadata this virtual concat never carries.
+            meta['layer_class'] = 'Concat'
         meta['source_layer'] = layer.name
 
         if meta:
@@ -314,6 +322,12 @@ class LowerToAieIr(ModelOptimizerPass):
             return 'layer_norm'
         if layer.class_name == 'ClassTokenSlice':
             return 'slice'
+        if layer.class_name == 'Concatenate':
+            # Same virtual-concat op the attention head decomposition emits: folded
+            # into a concat_view by FoldViewOps and realized as staggered shared-buffer
+            # writers, so a feature-axis Concatenate in the model (e.g. the split MLP
+            # fc1) is handled without a dedicated kernel.
+            return 'concat'
         if layer.class_name == 'Merge' and (layer.get_attr('op', '') or '').lower() == 'add':
             return 'add'
         return layer.class_name.lower()
