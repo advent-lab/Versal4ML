@@ -17,6 +17,7 @@ from hls4ml.writer import get_writer
 from ...device_catalog import load_device_catalog
 from ...ir import get_backend_context
 from ...model import AIEModel
+from ...system_plan import normalize_pl_config
 
 log = logging.getLogger(__name__)
 
@@ -218,9 +219,7 @@ class AIEBackend(Backend):
         # that emission path lands.
         _pl_data_mover_modes = ('benchmark', 'memory_stream', 'external_stream')
         if str(pl_data_mover_mode).lower() not in _pl_data_mover_modes:
-            raise ValueError(
-                f'pl_data_mover_mode must be one of {_pl_data_mover_modes}, got {pl_data_mover_mode!r}.'
-            )
+            raise ValueError(f'pl_data_mover_mode must be one of {_pl_data_mover_modes}, got {pl_data_mover_mode!r}.')
         pl_data_mover_mode = str(pl_data_mover_mode).lower()
 
         device_info = copy.deepcopy(self._get_device_info(part))
@@ -267,6 +266,7 @@ class AIEBackend(Backend):
             },
         }
 
+        normalize_pl_config(config['AIEConfig'])
         return config
 
     def build(self, model, make_target='all', env=None, log_to_stdout=True):

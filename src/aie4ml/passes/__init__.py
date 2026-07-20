@@ -5,7 +5,8 @@ from .compact_buffer_rank import CompactBufferRank
 from .concat_materialize import MaterializeConcatBuffers
 from .decompose_batched_matmul import DecomposeBatchedMatmul
 from .fold_apply_alpha import FoldApplyAlpha
-from .fold_output_scale import FoldOutputScale
+from .fold_bias import FoldBias
+from .fold_scale import FoldScale
 from .fold_views import FoldViewOps
 from .force_float_mode import ForceFloatMode
 from .fuse_activation import FuseActivationCasts
@@ -27,7 +28,8 @@ __all__ = [
     'DecomposeBatchedMatmul',
     'FuseActivationCasts',
     'FoldApplyAlpha',
-    'FoldOutputScale',
+    'FoldBias',
+    'FoldScale',
     'ForceFloatMode',
     'FoldViewOps',
     'CompactBufferRank',
