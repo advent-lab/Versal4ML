@@ -226,8 +226,9 @@ def _kernel_entry(name: str, template_dir: str, context: Dict[str, Any] | None =
     base = template_base or name
     return {
         'name': name,
-        'cpp_template': f'{template_dir}/{name}.cpp.jinja',
-        'cfg_template': f'{template_dir}/{name}.cfg.jinja',
+        'cpp_template': f'{template_dir}/{base}.cpp.jinja',
+        'cfg_template': f'{template_dir}/{base}.cfg.jinja',
+        'context': dict(context or {}),
     }
 
 
@@ -264,6 +265,10 @@ def build_pl_plan(
     """Describe the PL data path for a given ``PLDataMoverMode``: which kernels to emit,
     the v++ linker connectivity (``nk=`` / ``sc=``), and the host's timing wiring.
 
+    ``ifm_tensors`` is the per-graph-input-tensor spec list from :func:`_build_ifm_tensor_specs`
+    (``port_base`` / ``n_streams`` / ``ifm_per_stream``), one entry per input tensor. memory_stream
+    emits one mm2s CU per entry; the total input PLIO count is ``sum(n_streams)``.
+
     This is the single source of truth consumed by:
       * the writer            -> ``plan['kernels']`` (which .cpp/.cfg templates to render),
       * ``Makefile.jinja``    -> kernel ``.xo`` list + per-kernel build,
@@ -272,8 +277,8 @@ def build_pl_plan(
 
     Modes:
       ``benchmark``     single combined ``ddr_pl_aie_datamover`` CU (today's design);
-      ``memory_stream`` split ``mm2s`` + ``s2mm`` double-buffered CUs, plus a shared
-                        ``tick_gen`` timer CU when PL timing is on (separate CUs have
+      ``memory_stream`` one ``mm2s`` CU per input tensor + one ``s2mm`` CU, double-buffered, plus a
+                        shared ``tick_gen`` timer CU when PL timing is on (separate CUs have
                         independent ``ap_start``, so one timer gives a common time base);
       ``external_stream`` on-chip HLS ``traffic_gen`` source -> AIE -> ``s2mm`` (a
                         synthesizable stand-in for an external AXI producer); PL timing off.
@@ -330,7 +335,7 @@ def build_pl_plan(
             timer = 'tick_gen'
             kernels.append(_kernel_entry(timer, _DEPLOYMENT_TEMPLATE_DIR))
             nk.append(f'{timer}:1:{timer}')
-            # PL-to-PL event pulses give tick_gen a single time base across the two CUs.
+            # PL-to-PL event pulses give tick_gen a single time base across the CUs.
             sc += [
                 f'{ifm_k}.ev_first_send:{timer}.ev_first_send',
                 f'{ifm_k}.ev_last_send:{timer}.ev_last_send',
