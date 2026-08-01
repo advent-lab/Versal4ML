@@ -378,7 +378,13 @@ def build_pl_plan(
             )
             enable_pl_timing = False
         src_k, ofm_k = 'traffic_gen', 's2mm'
-        kernels = [_kernel_entry(src_k, _DEPLOYMENT_TEMPLATE_DIR), _kernel_entry(ofm_k, _DEPLOYMENT_TEMPLATE_DIR)]
+        # external_stream has a single output tensor (guarded); its one s2mm drains all n_ofm
+        # streams. The parameterized s2mm template needs kernel_name/n_streams; ofm_per_stream
+        # falls back to the shared system_io value (not overridden here).
+        kernels = [
+            _kernel_entry(src_k, _DEPLOYMENT_TEMPLATE_DIR),
+            _kernel_entry(ofm_k, _DEPLOYMENT_TEMPLATE_DIR, {'n_streams': n_ofm, 'kernel_name': ofm_k}, template_base='s2mm'),
+        ]
         nk = [f'{src_k}:1:{src_k}', f'{ofm_k}:1:{ofm_k}']
         sc = [f'{src_k}.s_out_{i}:ai_engine_0.PLIO_ifm_{p}' for i, p in enumerate(model_ifm_ports)]
         sc += [f'ai_engine_0.PLIO_ofm_{p}:{ofm_k}.s_in_{i}' for i, p in enumerate(model_ofm_ports)]
