@@ -197,7 +197,21 @@ class AIEProjectEmitter:
             name = kernel['name']
             # The data movers read the shared system_io bag. A PL COMPUTE kernel (an offloaded
             # layer) is per-cut, so it carries its own template_vars, which take precedence.
-            kernel_ctx = {**system_io, **kernel.get('template_vars', {})}
+            extra_vars = {}
+            if kernel.get('is_hls4ml_compute'):
+                # Slice the layer out of the retained hls4ml ModelGraph, generate its HLS firmware
+                # under pl/<name>_hls/, and enrich the wrapper template vars (types, nnet call, etc.).
+                from .pl_hls4ml import generate_pl_kernel
+
+                tv = kernel.get('template_vars', {})
+                extra_vars = generate_pl_kernel(
+                    ctx,
+                    name=name,
+                    source_layer=tv['source_layer'],
+                    beats_per_iter=tv['beats_per_iter'],
+                    out_dir=output_dir,
+                )
+            kernel_ctx = {**system_io, **kernel.get('template_vars', {}), **extra_vars}
             self._render_template(env, kernel['cpp_template'], output_dir / 'pl' / f'{name}.cpp', kernel_ctx)
             self._render_template(env, kernel['cfg_template'], output_dir / 'pl' / f'{name}.cfg', kernel_ctx)
 
