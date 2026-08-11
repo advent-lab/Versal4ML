@@ -17,3 +17,5 @@ transformer/mha_stepbystep_1/mha_dot_ViT_size.onnx
 transformer/mha_stepbystep_1/mha_dot_ViT_size.png
 transformer/mha_stepbystep_1/mha_stepbystep_ViT_size.py
 transformer/mha_stepbystep_1/mha_stepbystep.py
+.vscode/vspdb.json
+CLAUDE.md
