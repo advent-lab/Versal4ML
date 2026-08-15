@@ -16,7 +16,6 @@ from ...utils import (
     extract_inner_outer,
     find_tile_split,
     parse_directives,
-    require_power_of_two,
 )
 from ...utils.io import view_shape
 from ...utils.precision import (
@@ -32,6 +31,7 @@ from .common import (
     GAMMA_FRAC_BITS,
     layernorm_vec_size,
     pack_layernorm_param,
+    validate_layernorm_tile_contract,
 )
 from .config import LayerNormConfig
 
@@ -154,8 +154,15 @@ class LayerNormI8OpImplVariant(OpImplVariant):
             io_route=io_route,
         )
 
-    def validate_config(self, node: OpNode, config: LayerNormConfig, _device) -> None:
-        require_power_of_two(f'{node.name}: cols', config.cols)
+    def validate_config(self, node: OpNode, config: LayerNormConfig, device) -> None:
+        validate_layernorm_tile_contract(
+            node_name=node.name,
+            precision=config.precision,
+            tile_outer=int(config.rows),
+            full_inner=int(config.cols),
+            bank_bytes=int(device.bank_mem_bytes),
+            vec_size=int(config.vec_size),
+        )
         if not (0 <= config.out_shift <= 15):
             raise ValueError(
                 f'{node.name}: out_shift={config.out_shift} must be in [0, 15]; '

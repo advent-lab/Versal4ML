@@ -4,7 +4,7 @@ import math
 from typing import Any, Dict
 
 from ....aie_types import FloatIntent
-from ....ir.graph import OpImplInstance, OpNode, input_tensor_for_role
+from ....ir.graph import STAGING_CONTRACTS, OpImplInstance, OpNode, input_tensor_for_role
 from ...base import OpImplFootprint, OpImplVariant
 from ...common_types import PortBinding, PortMap
 from ...registry import register_variant
@@ -68,6 +68,32 @@ class AddOpImplVariant(OpImplVariant):
             (lhs_tensor.name, rhs_tensor.name),
             input_contracts,
         )
+
+        # Explicit contract override. By default the add adopts its LHS producer's
+        # contract, which for a Dense LHS means 'inner' (ports partition the feature
+        # axis). A row (token) decomposition downstream needs the add's output ports to
+        # partition the TOKEN axis instead, which no producer will ever hand it. Forcing
+        # 'outer' re-stages every mismatched input through a memtile (the same patch
+        # resolve_input_contract already emits for a natural conflict) and drops the
+        # preserved staging -- a re-tiled input cannot keep its producer's port layout,
+        # so cas_num falls back to the parallelism directive.
+        forced_contract = (directives or {}).get('staging_contract')
+        if forced_contract is not None:
+            forced = str(forced_contract)
+            if forced not in STAGING_CONTRACTS:
+                raise ValueError(
+                    f'{node.name}: staging_contract={forced!r} is not one of {sorted(STAGING_CONTRACTS)}.'
+                )
+            if forced != staging_contract:
+                conflict_patches = {
+                    name: 'memtile'
+                    for name in (lhs_tensor.name, rhs_tensor.name)
+                    if name in input_contracts and input_contracts[name].contract != forced
+                }
+                staging_patches = {}
+                preserved_staging = None
+                staging_contract = forced
+
         route_patches = {**conflict_patches, **staging_patches}
         if route_patches:
             io_route = {**io_route, 'inputs': {**io_route.get('inputs', {}), **route_patches}}
