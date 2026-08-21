@@ -147,6 +147,10 @@ class DecomposeBatchedMatmul(AIEPass):
         dead[id(sm)] = sm
         softmax_axis = int(sm.metadata.get('softmax_axis', -1))
         softmax_directives = dict(sm.directives or {})   # carry HCCS knobs to each head
+        # User-facing layer behind the batched softmax ('enc0_attn_softmax'). Each per-head
+        # softmax inherits it so consumers that key on the source model can find the layer a
+        # head came from (the PL offload's hls4ml slicer looks the layer up by this name).
+        softmax_source = str(sm.metadata.get('source_layer') or sm.name)
         attn_after, attn_prec = self._forward_skip_acts(sm.outputs[0], dead)
 
         av = attn_after.consumers[0] if len(attn_after.consumers) == 1 else None
@@ -186,7 +190,7 @@ class DecomposeBatchedMatmul(AIEPass):
             )
             attn_h = self._make_softmax(
                 graph, f'{base}_h{h}_softmax', score_h, softmax_axis, attn_prec,
-                directives=softmax_directives,
+                directives=softmax_directives, source_layer=softmax_source,
             )
             v_h = self._make_slice(graph, f'{base}_h{h}_v', act_v, start, head_dim)
             ctx_h = self._make_matmul(
@@ -297,13 +301,16 @@ class DecomposeBatchedMatmul(AIEPass):
         graph.add_node(node)
         return out
 
-    def _make_softmax(self, graph, name, source, axis, out_precision, directives=None) -> TensorVar:
+    def _make_softmax(self, graph, name, source, axis, out_precision, directives=None,
+                      source_layer=None) -> TensorVar:
         node = OpNode(name=f'{name}_aie', op_type='softmax', dialect=self._dialect(graph))
         node.metadata.update({
             'softmax_axis': int(axis),
             'layer_class': 'Softmax',
             'input_roles': ['lhs'],
         })
+        if source_layer:
+            node.metadata['source_layer'] = source_layer
         if directives:
             node.directives.update(directives)
         source.consumers.append(node)

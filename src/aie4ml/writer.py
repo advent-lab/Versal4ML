@@ -195,9 +195,35 @@ class AIEProjectEmitter:
         # under pl/ or pl/deployment/, but always render to pl/<name>.{cpp,cfg}.
         for kernel in system_io['pl_plan']['kernels']:
             name = kernel['name']
-            # Per-kernel context (e.g. an mm2s mover's own n_streams) overrides the shared bag.
-            kernel_ctx = {**system_io, **kernel.get('context', {})}
-            self._render_template(env, kernel['cpp_template'], output_dir / 'pl' / f'{name}.cpp', kernel_ctx)
+            # The data movers read the shared system_io bag. A PL COMPUTE kernel (an offloaded
+            # layer) is per-cut, so it carries its own template_vars, which take precedence.
+            extra_vars = {}
+            if kernel.get('is_hls4ml_compute'):
+                # Slice the layer out of the retained hls4ml ModelGraph, generate its HLS firmware
+                # under pl/<name>_hls/, and enrich the wrapper template vars (types, nnet call, etc.).
+                from .pl_hls4ml import generate_pl_kernel
+
+                tv = kernel.get('template_vars', {})
+                extra_vars = generate_pl_kernel(
+                    ctx,
+                    name=name,
+                    source_layer=tv['source_layer'],
+                    beats_per_iter=tv['beats_per_iter'],
+                    n_op_inputs=tv['n_op_inputs'],
+                    shards_per_input=tv['shards_per_input'],
+                    out_dir=output_dir,
+                )
+            # Persist any HLS clock over-constraint back onto the kernel dict so the (later) Makefile
+            # render emits `--freqhz` for this kernel's `.xo` synthesis (same pl_plan object).
+            if extra_vars.get('syn_freqhz'):
+                kernel['syn_freqhz'] = extra_vars['syn_freqhz']
+            # Movers publish their per-kernel vars under 'context' (_kernel_entry); PL compute
+            # kernels under 'template_vars'. Merge both; extra_vars (hls4ml-derived) wins last.
+            kernel_ctx = {**system_io, **kernel.get('context', {}), **kernel.get('template_vars', {}), **extra_vars}
+            # A compute kernel may override its cpp template (e.g. LayerNorm's array-based wrapper);
+            # the .cfg template stays the generic one (same firmware includes).
+            cpp_template = extra_vars.get('cpp_template', kernel['cpp_template'])
+            self._render_template(env, cpp_template, output_dir / 'pl' / f'{name}.cpp', kernel_ctx)
             self._render_template(env, kernel['cfg_template'], output_dir / 'pl' / f'{name}.cfg', kernel_ctx)
 
         self._render_template(env, 'system.cfg.jinja', output_dir / 'system.cfg', system_io)

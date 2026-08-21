@@ -110,15 +110,26 @@ def extract_layer_directives(layer, model) -> Dict[str, Any]:
     if io_route_cfg:
         directives['io_route'] = io_route_cfg
 
+    hccs_cfg = cfg(layer, 'hccs', {})
+    if hccs_cfg:
+        if not isinstance(hccs_cfg, dict):
+            raise TypeError(f'{layer.name}: hccs override must be a dict.')
+        directives['hccs'] = dict(hccs_cfg)
+
+    # Execution domain for this layer: 'aie' (default, on the AIE array) or 'pl' (offloaded to
+    # the FPGA fabric
+    run_on = str(cfg(layer, 'run_on', 'aie')).lower()
+    if run_on not in ('aie', 'pl'):
+        raise ValueError(f"{layer.name}: run_on must be 'aie' or 'pl', got {run_on!r}.")
+    if run_on == 'pl':
+        directives['run_on'] = 'pl'
+
     # Integer Softmax approximation (HCCS) knobs. Mirrors the ONNX frontend so a
     # keras/hls4ml model can configure Softmax via
     #   cfg['LayerName'][name] = {'approximation': 'hccs', 'hccs': {'B':.., 'S':.., 'Dmax':..}}
     approximation_cfg = cfg(layer, 'approximation', None)
     if approximation_cfg is not None:
         directives['approximation'] = str(approximation_cfg)
-    hccs_cfg = cfg(layer, 'hccs', None)
-    if isinstance(hccs_cfg, dict) and hccs_cfg:
-        directives['hccs'] = dict(hccs_cfg)
 
     # Softmax key-axis padding. The kernel reduces in vec_size (32) lanes, so the key
     # axis is padded up to a multiple of 32; cols_valid is the logical key count and

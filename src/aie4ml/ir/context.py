@@ -73,6 +73,8 @@ class DeviceSpec:
     max_mem_out_ports: int
     dialect: str
     vector_bytes: int = 64
+    # Concrete Vitis FPGA part string (e.g. 'xcve2802-vsvh1760-2MP-e-S'), 
+    part: str = ''
     # Memtile DMA-channel budget, distinct from the stream-port caps above. A memtile has
     # a fixed number of mm2s (read) and s2mm (write) DMA channels -- 6 each on AIE-ML --
     # and each shared-buffer reader consumes one mm2s channel, each writer one s2mm. The
@@ -132,6 +134,7 @@ class DeviceSpec:
             max_mem_out_ports=_require_int(cfg, 'MaxMemTileOutPorts'),
             dialect=detect_dialect(str(cfg['Generation'])),
             vector_bytes=int(cfg.get('VectorBytes', 64)),
+            part=str(cfg.get('Part', '') or ''),
             max_mem_mm2s_channels=int(cfg.get('MaxMemTileMM2SChannels', 6)),
             max_mem_s2mm_channels=int(cfg.get('MaxMemTileS2MMChannels', 6)),
             shared_buffer_num_buffers=int(cfg.get('SharedBufferNumBuffers', 2)),
@@ -174,6 +177,8 @@ class AIEBackendContext:
     aie_config: Dict[str, Any] = field(default_factory=dict)
     traits: TraitRegistry = field(default_factory=TraitRegistry)
     ir: AIEPipelineIR = field(default_factory=AIEPipelineIR)
+    # The source frontend model (hls4ml ModelGraph). 
+    source_model: Any = None
 
     def reset_ir(self) -> None:
         self.ir.reset()
