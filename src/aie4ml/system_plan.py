@@ -635,9 +635,10 @@ def pack_host_data(model_or_ctx, X=None):
         outputs={bplan.model_output_tensor: layout.outputs[bplan.model_output_tensor]},
     )
 
-    # One X per graph input tensor. Default: deterministic pseudo-random per tensor (its own seed
-    # so distinct inputs get distinct data). A user-supplied X may be a single array (one input)
-    # or a {tensor_name: array} dict (prepare_inputs handles both).
+    # Everything below is MODEL-boundary only: cut tensors are graph I/O too, but the PL compute
+    # kernels drive them, so the host neither packs input for them nor sizes a mover by them. Using
+    # the full layout here folds a cut tensor into the port-ordered IFM/OFM lists and hands s2mm a
+    # cut tensor's size (the board hang). One X per MODEL input tensor; deterministic per-tensor seed.
     if X is None:
         X = np.random.default_rng(0).random(boundary, dtype=np.float64) * 2.0 - 1.0
 
