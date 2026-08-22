@@ -798,20 +798,21 @@ def pack_host_data(model_or_ctx, X=None):
         outputs={bplan.model_output_tensor: layout.outputs[bplan.model_output_tensor]},
     )
 
-    # One X per graph input tensor. Default: deterministic pseudo-random per tensor (its own seed
-    # so distinct inputs get distinct data). A user-supplied X may be a single array (one input)
-    # or a {tensor_name: array} dict (prepare_inputs handles both).
+    # Everything below is MODEL-boundary only: cut tensors are graph I/O too, but the PL compute
+    # kernels drive them, so the host neither packs input for them nor sizes a mover by them. Using
+    # the full layout here folds a cut tensor into the port-ordered IFM/OFM lists and hands s2mm a
+    # cut tensor's size (the board hang). One X per MODEL input tensor; deterministic per-tensor seed.
     if X is None:
         X = {
             tname: np.random.default_rng(seed).random(ports[0].numpy_boundary_shape, dtype=np.float64) * 2.0 - 1.0
-            for seed, (tname, ports) in enumerate(layout.inputs.items())
+            for seed, (tname, ports) in enumerate(model_layout.inputs.items())
         }
-    prepared = prepare_inputs(layout, X, iterations=1, quantize=True)  # {tensor: (1, *boundary)}
+    prepared = prepare_inputs(model_layout, X, iterations=1, quantize=True)  # {tensor: (1, *boundary)}
 
     # One DDR buffer per INPUT TENSOR (== one per mm2s mover), ordered by the tensor's first PLIO
     # port. Each tensor's own PLIO-port tiles are round-robin interleaved into its buffer, exactly
     # as the original single-input mover expects; a single sharded input yields exactly one buffer.
-    tensor_order = sorted(layout.inputs.items(), key=lambda kv: min(int(p.port) for p in kv[1]))
+    tensor_order = sorted(model_layout.inputs.items(), key=lambda kv: min(int(p.port) for p in kv[1]))
     ifm_packed_tensors = []
     for tname, ports in tensor_order:
         tiles = []
@@ -831,7 +832,7 @@ def pack_host_data(model_or_ctx, X=None):
 
     # Per-OUTPUT-TENSOR sizes (32-bit words), ordered by first PLIO port -- one per s2mm mover.
     # The device produces the output data, so the host only needs each buffer's size to allocate it.
-    ofm_order = sorted(layout.outputs.items(), key=lambda kv: min(int(p.port) for p in kv[1]))
+    ofm_order = sorted(model_layout.outputs.items(), key=lambda kv: min(int(p.port) for p in kv[1]))
     ofm_size_tensors = []
     for tname, ports in ofm_order:
         p0 = ports[0]
