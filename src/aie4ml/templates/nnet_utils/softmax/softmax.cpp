@@ -73,16 +73,18 @@ inline __attribute__((always_inline)) void softmax_i8<ConfigT>::softmax_row(
         acc = aie::mac(acc, d8, aie::broadcast<int8, VEC>(-S));
 
         aie::vector<int16, VEC> score16 = acc.template to_vector<int16>(0);
+        // This change is specific to ViT where the HCCS parameters are tained for each softmax
+        // RELU on the score. The kernel has no clip and relies on B - S*Dmax >= 0 to keep every
+        // score non-negative; that FORBIDS the trained (sparse) HCCS regime where B - S*Dmax < 0.
+        // Clipping here lets calibrated params (far keys -> 0) work, and is a no-op when the
+        // score is already non-negative (the placeholder/legal case) -> no regression.
+        score16 = aie::max(score16, aie::broadcast<int16, VEC>((int16)0));
         if constexpr (TAIL != 0) {
-            if (i == LAST) {
-                aie::vector<int32, VEC> av = acc.template to_vector<int32>(0);
-                av = aie::select(aie::zeros<int32, VEC>(), av, tail_mask);
-                acc.from_vector(av);
+            if (i == LAST)
                 score16 = aie::select(aie::zeros<int16, VEC>(), score16, tail_mask);
-            }
         }
 
-        acc_sum = aie::add(acc_sum, acc);
+        acc_sum = aie::add(acc_sum, aie::from_vector<acc32>(score16));  // sum of RELU'd scores
         *scratch_it++ = score16;
     }
 

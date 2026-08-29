@@ -77,7 +77,8 @@ class LayerNormI8OpImplVariant(OpImplVariant):
             return False
         in_prec = resolve_exact_storage_dtype(in_tensor.precision, namespace='lhs', layer_name=node.name)
         out_prec = resolve_exact_storage_dtype(node.outputs[0].precision, namespace='output', layer_name=node.name)
-        return int(in_prec.width) == 8 and bool(in_prec.signed) and int(out_prec.width) == 8 and bool(out_prec.signed)
+        # int8 output always (feeds the next int8 matmul); input may be int16 (residual stream).
+        return int(in_prec.width) in (8, 16) and bool(in_prec.signed) and int(out_prec.width) == 8 and bool(out_prec.signed)
 
     def resolve(self, node: OpNode, device, directives=None) -> LayerNormConfig:
         io_route, input_contracts, parallel_cfg = parse_directives(directives)

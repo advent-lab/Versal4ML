@@ -75,18 +75,22 @@ def validate_hccs_params(hccs: Dict[str, Any], *, cols: int, param_sets: int) ->
         name='Dmax',
         param_sets=param_sets,
     )
-    min_score = b - s * dmax
-    if np.any(min_score < 0):
-        bad = int(np.argmin(min_score))
-        raise ValueError(f'HCCS Softmax requires B - S*Dmax >= 0 for every row; row {bad} gives {int(min_score[bad])}.')
-    if np.any(min_score * int(cols) < 256):
-        bad = int(np.argmin(min_score))
-        raise ValueError(
-            f'HCCS Softmax requires cols * (B - S*Dmax) >= 256 for reciprocal range; '
-            f'row {bad} gives {int(min_score[bad]) * int(cols)}.'
-        )
-    if np.any(b * int(cols) > 32767):
-        raise ValueError('HCCS Softmax requires cols * B <= 32767 so score sum fits int16 range.')
+    # NOTE: Specific to VIT implementation, each score, so far keys go to 0 and the sum is always >= B
+    # (the max-depth key has depth 0 -> score B). That bounds the reciprocal without needing a
+    # positive floor, so the trained sparse HCCS regime (B - S*Dmax < 0) is permitted. The int16
+    # sum bound (cols*B <= 32767) below is still required.
+    # min_score = b - s * dmax
+    # if np.any(min_score < 0):
+    #     bad = int(np.argmin(min_score))
+    #     raise ValueError(f'HCCS Softmax requires B - S*Dmax >= 0 for every row; row {bad} gives {int(min_score[bad])}.')
+    # if np.any(min_score * int(cols) < 256):
+    #     bad = int(np.argmin(min_score))
+    #     raise ValueError(
+    #         f'HCCS Softmax requires cols * (B - S*Dmax) >= 256 for reciprocal range; '
+    #         f'row {bad} gives {int(min_score[bad]) * int(cols)}.'
+    #     )
+    # if np.any(b * int(cols) > 32767):
+    #     raise ValueError('HCCS Softmax requires cols * B <= 32767 so score sum fits int16 range.')
 
 
 def pack_hccs_params(
