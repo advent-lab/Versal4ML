@@ -110,12 +110,6 @@ def extract_layer_directives(layer, model) -> Dict[str, Any]:
     if io_route_cfg:
         directives['io_route'] = io_route_cfg
 
-    # Approximation family + its parameters (HCCS Softmax: B / S / Dmax calibration constants).
-    # Mirrors the ONNX frontend's normalize_directives so both frontends can lower Softmax.
-    approximation = cfg(layer, 'approximation')
-    if approximation is not None:
-        directives['approximation'] = str(approximation)
-
     hccs_cfg = cfg(layer, 'hccs', {})
     if hccs_cfg:
         if not isinstance(hccs_cfg, dict):
@@ -129,6 +123,13 @@ def extract_layer_directives(layer, model) -> Dict[str, Any]:
         raise ValueError(f"{layer.name}: run_on must be 'aie' or 'pl', got {run_on!r}.")
     if run_on == 'pl':
         directives['run_on'] = 'pl'
+
+    # Integer Softmax approximation (HCCS) knobs. Mirrors the ONNX frontend so a
+    # keras/hls4ml model can configure Softmax via
+    #   cfg['LayerName'][name] = {'approximation': 'hccs', 'hccs': {'B':.., 'S':.., 'Dmax':..}}
+    approximation_cfg = cfg(layer, 'approximation', None)
+    if approximation_cfg is not None:
+        directives['approximation'] = str(approximation_cfg)
 
     # Softmax key-axis padding. The kernel reduces in vec_size (32) lanes, so the key
     # axis is padded up to a multiple of 32; cols_valid is the logical key count and

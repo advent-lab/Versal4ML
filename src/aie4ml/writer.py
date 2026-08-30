@@ -217,7 +217,9 @@ class AIEProjectEmitter:
             # render emits `--freqhz` for this kernel's `.xo` synthesis (same pl_plan object).
             if extra_vars.get('syn_freqhz'):
                 kernel['syn_freqhz'] = extra_vars['syn_freqhz']
-            kernel_ctx = {**system_io, **kernel.get('template_vars', {}), **extra_vars}
+            # Movers publish their per-kernel vars under 'context' (_kernel_entry); PL compute
+            # kernels under 'template_vars'. Merge both; extra_vars (hls4ml-derived) wins last.
+            kernel_ctx = {**system_io, **kernel.get('context', {}), **kernel.get('template_vars', {}), **extra_vars}
             # A compute kernel may override its cpp template (e.g. LayerNorm's array-based wrapper);
             # the .cfg template stays the generic one (same firmware includes).
             cpp_template = extra_vars.get('cpp_template', kernel['cpp_template'])

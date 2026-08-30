@@ -89,6 +89,20 @@ class DeviceSpec:
     shared_buffer_num_buffers: int = 2
     # Concrete Vitis FPGA part string (e.g. 'xcve2802-vsvh1760-2MP-e-S'), 
     part: str = ''
+    # Memtile DMA-channel budget, distinct from the stream-port caps above. A memtile has
+    # a fixed number of mm2s (read) and s2mm (write) DMA channels -- 6 each on AIE-ML --
+    # and each shared-buffer reader consumes one mm2s channel, each writer one s2mm. The
+    # port caps (8/8) bound a SINGLE buffer; the channel budget bounds every buffer the
+    # router collocates on one memtile. Exceeding it is aiecompiler 77-4353. Defaulted so
+    # a catalog that omits the keys is unaffected.
+    max_mem_mm2s_channels: int = 6
+    max_mem_s2mm_channels: int = 6
+    # Ping-pong depth of the materialized shared buffers. 2 (double-buffered) overlaps a
+    # producer's write with the consumer's read, but costs twice the DMA buffer
+    # descriptors per port; a memtile has a fixed BD pool, so a graph with many
+    # high-fanout shared buffers can exhaust it (aiecompiler 77-4352). Setting 1 halves
+    # the BD demand and serializes those transfers.
+    shared_buffer_num_buffers: int = 2
     # PL on-chip budget for the data mover preload buffers, as block geometry. The buffers are
     # bound to URAM or BRAM depending on PLMemory, so both pools are carried here; system
     # planning picks the matching one. Sourced from the catalog's "UltraRAM"/"BlockRAM" entries;
@@ -138,6 +152,9 @@ class DeviceSpec:
             max_mem_s2mm_channels=int(cfg.get('MaxMemTileS2MMChannels', 6)),
             shared_buffer_num_buffers=int(cfg.get('SharedBufferNumBuffers', 2)),
             part=str(cfg.get('Part', '') or ''),
+            max_mem_mm2s_channels=int(cfg.get('MaxMemTileMM2SChannels', 6)),
+            max_mem_s2mm_channels=int(cfg.get('MaxMemTileS2MMChannels', 6)),
+            shared_buffer_num_buffers=int(cfg.get('SharedBufferNumBuffers', 2)),
             uram_total_bytes=int(uram.get('TotalBytes', 0)),
             uram_block_bytes=int(uram.get('BlockBytes', 0)),
             uram_blocks=int(uram.get('Blocks', 0)),

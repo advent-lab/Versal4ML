@@ -253,6 +253,21 @@ class LowerToAieIr(ModelOptimizerPass):
             meta['concat_axis'] = axis
             meta['n_inputs'] = n_inputs
 
+
+        if layer.class_name == 'Softmax':
+            meta['input_roles'] = ['lhs']
+            axis = layer.get_attr('axis')
+            meta['softmax_axis'] = int(axis) if axis is not None else -1
+
+        if layer.class_name == 'Concatenate':
+            n_inputs = len(layer.inputs) if getattr(layer, 'inputs', None) else 2
+            meta['input_roles'] = [f'in{i}' for i in range(n_inputs)]
+            axis = layer.get_attr('axis')
+            axis = int(axis) if axis is not None else -1
+            meta['axis'] = axis            # FoldViewOps._fold_concat reads 'axis'
+            meta['concat_axis'] = axis
+            meta['n_inputs'] = n_inputs
+
         if layer.class_name == 'Transpose':
             meta['input_roles'] = ['lhs']
             perm = layer.get_attr('perm')
@@ -260,6 +275,35 @@ class LowerToAieIr(ModelOptimizerPass):
                 raise ValueError(f'{layer.name}: missing Transpose perm attribute.')
             meta['perm'] = [int(x) for x in perm]
             meta['data_format'] = layer.get_attr('data_format')
+
+        if layer.class_name == 'BatchedMatMul':
+            # Runtime a@b of two activation tensors (Q·Kᵀ, attn·V). The AIE
+            # backend decomposes this into per-head rank-2 matmuls before resolve.
+            meta['input_roles'] = ['lhs', 'rhs']
+            meta['use_bias'] = False
+            meta['transpose_b'] = bool(layer.get_attr('transpose_b', False))
+            scale = layer.get_attr('scale', 1.0)
+            meta['scale'] = float(scale) if scale is not None else 1.0
+
+        if layer.class_name == 'Reshape':
+            # Pure view; consumed/removed by the attention-decomposition pass.
+            meta['input_roles'] = ['lhs']
+            target = layer.get_attr('target_shape')
+            if target is not None:
+                meta['target_shape'] = [int(x) for x in target]
+
+        if layer.class_name == 'ClassTokenSlice':
+            # Take token 0 along the sequence axis: (batch, N, D) -> (batch, 1, D).
+            # axis=-2 is the sequence axis; _fold_slice normalizes it against rank.
+            meta['input_roles'] = ['lhs']
+            meta['axis'] = -2
+            meta['slices'] = [{'start': 0, 'extent': 1}]
+            meta['layer_class'] = 'Slice'
+            meta['source_class'] = 'ClassTokenSlice'
+
+        if layer.class_name == 'Merge' and (layer.get_attr('op', '') or '').lower() == 'add':
+            # Residual add (keras Add) -> elementwise add op.
+            meta['input_roles'] = ['lhs', 'rhs']
 
         if layer.class_name == 'BatchedMatMul':
             # Runtime a@b of two activation tensors (Q·Kᵀ, attn·V). The AIE
@@ -378,6 +422,8 @@ class LowerToAieIr(ModelOptimizerPass):
             # writers, so a feature-axis Concatenate in the model (e.g. the split MLP
             # fc1) is handled without a dedicated kernel.
             return 'concat'
+        if layer.class_name == 'Merge' and (layer.get_attr('op', '') or '').lower() == 'add':
+            return 'add'
         if layer.class_name == 'Merge':
             # keras Add/Subtract/... all become hls4ml 'Merge' with attr op; only add is supported.
             op = (layer.get_attr('op') or '').lower()

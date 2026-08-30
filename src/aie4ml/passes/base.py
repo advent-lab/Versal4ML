@@ -35,3 +35,6 @@ def run_aie_passes(ctx: AIEBackendContext, passes: Iterable[AIEPass]) -> None:
         if trace:
             from .trace import dump_logical_ir
             dump_logical_ir(ctx, tag=p.name)
+        if trace:
+            from .trace import dump_logical_ir
+            dump_logical_ir(ctx, tag=p.name)

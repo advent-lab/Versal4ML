@@ -123,6 +123,11 @@ def generate_pl_kernel(
                                  beats_per_iter=beats_per_iter, shards_per_input=shards_per_input, out_dir=out_dir)
 
     log = ctx.ir.logical
+    # TODO(pl-offload): the cut is matched by source_layer, which is AMBIGUOUS when one source
+    # layer yields several cuts (a batched softmax decomposed into per-head softmaxes) -- this
+    # returns the FIRST head's cut for every head. Harmless today because the per-head cuts are
+    # identical (same shape/width/precision), but if per-head cuts can ever differ, thread
+    # PLCut.node_name through the writer's template_vars and match on it instead.
     cut = next((c for c in log.pl_cuts if c.source_layer == layer), None)
     if cut is None:
         raise RuntimeError(f'no PL cut recorded for layer {layer!r}')

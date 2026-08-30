@@ -304,7 +304,6 @@ int main(int argc, char* argv[])
 {% for mover in pl_plan.host.ofm_movers %}
     {{ mover.name }}_rhdl.wait();
 {% endfor %}
-    s2mm_rhdl.wait();
 {% for k in pl_plan.host.compute_kernels %}
     {{ k.name }}_rhdl.wait();   // PL compute CU drained
 {% endfor %}

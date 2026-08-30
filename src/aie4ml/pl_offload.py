@@ -156,7 +156,12 @@ def _kernel_spec(ctx, layout, cut) -> PLKernelSpec:
                 f'{beats}. The PL kernel would have to change the data volume.'
             )
 
-    name = sanitize_identifier(cut.source_layer)
+    # CU name from the IR NODE, not the source layer: one source layer can yield several cuts
+    # (a batched softmax is decomposed into per-head softmaxes before excise), and CU names must
+    # be unique in system.cfg. Frontend nodes are named '<layer>_aie', so stripping the suffix
+    # keeps the classic single-layer CU name identical to the layer name.
+    node_base = cut.node_name[: -len('_aie')] if cut.node_name.endswith('_aie') else cut.node_name
+    name = sanitize_identifier(node_base)
     if name in _RESERVED_CU_NAMES:
         raise ValueError(
             f'{cut.source_layer}: a PL layer cannot be named {name!r} -- that CU name is reserved '
