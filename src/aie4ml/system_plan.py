@@ -221,13 +221,21 @@ def _build_ifm_tensor_specs(inputs_map: Dict[str, Any], batch: int) -> List[Dict
             raise RuntimeError(f'graph input {tname!r}: element count {total} not divisible by batch {batch}.')
         feat = total // int(batch)
         n_streams = len(ports)
+        # Fan-out aware sizing: size the mover from each PORT's own tile 
+        per_port_bytes = [int(math.prod(p.numpy_tile_shape)) * elem_bytes for p in ports]
+        for pb in per_port_bytes:
+            if pb % _DDR_WORD_BYTES != 0:
+                raise NotImplementedError(
+                    f'graph input {tname!r}: per-stream {pb} B is not a multiple of {_DDR_WORD_BYTES} '
+                    'B/word; 512-bit per-stream padding is not yet supported.'
+                )
         specs.append(
             {
                 'tensor': tname,
                 'port_base': min(int(p.port) for p in ports),
                 'n_streams': n_streams,
-                'ifm_per_stream': _stream_words_512(batch, feat, elem_bytes, n_streams, 'input'),
-                'size_words': (int(batch) * feat * elem_bytes) // 4,
+                'ifm_per_stream': max(per_port_bytes) // _DDR_WORD_BYTES,
+                'size_words': sum(per_port_bytes) // 4,
             }
         )
     specs.sort(key=lambda s: s['port_base'])
@@ -254,13 +262,21 @@ def _build_ofm_tensor_specs(outputs_map: Dict[str, Any], batch: int) -> List[Dic
             raise RuntimeError(f'graph output {tname!r}: element count {total} not divisible by batch {batch}.')
         feat = total // int(batch)
         n_streams = len(ports)
+        # Fan-out aware sizing: size the mover from each PORT's own tile 
+        per_port_bytes = [int(math.prod(p.numpy_tile_shape)) * elem_bytes for p in ports]
+        for pb in per_port_bytes:
+            if pb % _DDR_WORD_BYTES != 0:
+                raise NotImplementedError(
+                    f'graph output {tname!r}: per-stream {pb} B is not a multiple of {_DDR_WORD_BYTES} '
+                    'B/word; 512-bit per-stream padding is not yet supported.'
+                )
         specs.append(
             {
                 'tensor': tname,
                 'port_base': min(int(p.port) for p in ports),
                 'n_streams': n_streams,
-                'ofm_per_stream': _stream_words_512(batch, feat, elem_bytes, n_streams, 'output'),
-                'size_words': (int(batch) * feat * elem_bytes) // 4,
+                'ofm_per_stream': max(per_port_bytes) // _DDR_WORD_BYTES,
+                'size_words': sum(per_port_bytes) // 4,
             }
         )
     specs.sort(key=lambda s: s['port_base'])
