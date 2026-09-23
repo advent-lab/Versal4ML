@@ -142,7 +142,7 @@ class DecomposeMlpRows(AIEPass):
 
     # -- chain discovery + rewrite ------------------------------------------ #
     def _decompose_chain(self, graph, head: OpNode, g: int, dead: Dict[int, OpNode]) -> None:
-        chain = self._collect_tokenwise_chain(head)
+        chain = self._collect_tokenwise_chain(head, graph)
         chain_ids = {id(op) for op in chain}
         chain_out = chain[-1].outputs[0]
 
@@ -188,11 +188,19 @@ class DecomposeMlpRows(AIEPass):
                 cons.roles[concat.name] = cons.roles.pop(chain_out.name)
             concat.consumers.append(cons)
 
+        # If the region output is ITSELF a graph output (no on-chip consumer -- e.g. an
+        # encoder-only ViT whose output is the last residual add, with no head LayerNorm to
+        # consume it), the concat becomes the graph output. Retarget the name so the output does
+        # not dangle at the now-dead chain_out (KeyError in transport collect otherwise).
+        outs = graph.output_tensor_names
+        if chain_out.name in outs:
+            outs[outs.index(chain_out.name)] = concat.name
+
         # Drop the original chain nodes and their now-orphaned tensors.
         for op in chain:
             dead[id(op)] = op
 
-    def _collect_tokenwise_chain(self, head: OpNode) -> List[OpNode]:
+    def _collect_tokenwise_chain(self, head: OpNode, graph=None) -> List[OpNode]:
         """head + the run of single-consumer token-wise ops after it.
 
         Stops at the first consumer that is not token-wise (a LayerNorm, a matmul,
@@ -200,12 +208,21 @@ class DecomposeMlpRows(AIEPass):
         the head LayerNorm means the concat that replaces the region output feeds a
         row-splitting op, which consumes it within-slice (legal zero... materialized
         gather). The add's second (skip) input is sliced on demand during cloning.
+
+        Also stops BEFORE any op whose output is a GRAPH OUTPUT: a row-decomposed graph
+        output cannot be materialized as a single ofm tensor (its row-group producers
+        surface as separate model outputs). Leaving that op out of the region makes it
+        read the concat and emit one clean output tensor -- needed for an encoder-only
+        (headless) ViT whose output is the residual add, with no head to consume the concat.
         """
+        outs = set(graph.output_tensor_names) if graph is not None else set()
         chain = [head]
         cur = head.outputs[0]
         while len(cur.consumers) == 1:
             nxt = cur.consumers[0]
             if nxt.op_type not in _TOKENWISE_OPS:
+                break
+            if any(o.name in outs for o in nxt.outputs):
                 break
             chain.append(nxt)
             cur = nxt.outputs[0]

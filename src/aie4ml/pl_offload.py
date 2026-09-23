@@ -47,11 +47,20 @@ class PLKernelSpec:
     beats_per_iter: int  # AXIS beats ONE stream carries per iteration
     cpp_template: str
     cfg_template: str
+    # INPUT-ADJACENT cut: the excised layer's input IS the model input, so there is no AIE stage to
+    # tap for a PLIO_ofm. The single operand is instead fed by a DEDICATED mm2s mover that reads the
+    # model-input DDR buffer (same data the AIE's own mover streams for the residual). Names that
+    # model-input tensor; when set, cut_out_port_groups is empty and s_in is wired mover.s_out -> s_in.
+    input_mover_tensor: str | None = None
+
+    @property
+    def is_input_adjacent(self) -> bool:
+        return self.input_mover_tensor is not None
 
     @property
     def n_op_inputs(self) -> int:
         """Number of distinct operand tensors (1 for softmax, 2 for add)."""
-        return len(self.cut_out_port_groups)
+        return len(self.cut_out_port_groups) or (1 if self.is_input_adjacent else 0)
 
     @property
     def cut_out_ports(self) -> List[int]:
@@ -61,7 +70,9 @@ class PLKernelSpec:
 
     @property
     def n_in(self) -> int:
-        return len(self.cut_out_ports)
+        # s_in ports: the ofm-fed operand shards, plus (for an input-adjacent cut) the single
+        # mover-fed operand whose streams == the output shard count (symmetric elementwise kernel).
+        return len(self.cut_out_ports) + (self.shards_per_input if self.is_input_adjacent else 0)
 
     @property
     def n_out(self) -> int:
@@ -123,22 +134,43 @@ def resolve_pl_offload(model_or_ctx, layout) -> BoundaryPlan:
 
 def _kernel_spec(ctx, layout, cut) -> PLKernelSpec:
     """Describe the PL kernel that replaces one excised layer (single- or multi-input)."""
-    # One PLIO_ofm port group per OP INPUT (AIE -> PL); the single output group (PL -> AIE).
-    out_groups = [layout.outputs.get(t) for t in cut.cut_out_tensors]
     in_ports = layout.inputs.get(cut.cut_in_tensor)  # PL -> AIE
-    missing = [t for t, g in zip(cut.cut_out_tensors, out_groups) if not g]
-    if missing or not in_ports:
+    if not in_ports:
         raise RuntimeError(
-            f'{cut.source_layer}: cut tensors did not materialize as PLIO ports '
-            f'(missing out={missing}, in={cut.cut_in_tensor!r} -> {bool(in_ports)}). '
+            f'{cut.source_layer}: cut-in {cut.cut_in_tensor!r} did not materialize as PLIO ports. '
             'The physical plan and the recorded cut disagree.'
         )
 
-    # every input group must have the same port count as the output. Port counts follow 
-    # the producers' output sharding (each operand's CAS_NUM) and the consumer's input 
-    # sharding (CAS_LENGTH); reject a mismatch
+    # One PLIO_ofm port group per OP INPUT (AIE -> PL). INPUT-ADJACENT special case: a cut-out that
+    # is the MODEL INPUT has no ofm (it is realized as an ifm feeding the on-chip residual); it lands
+    # in layout.inputs instead. It is then fed to the PL kernel by a dedicated mover, so its "group"
+    # is empty and it is recorded on input_mover_tensor.
+    out_groups = []
+    input_mover_tensor = None
+    for t in cut.cut_out_tensors:
+        group = layout.outputs.get(t)
+        if group:
+            out_groups.append(group)
+            continue
+        if layout.inputs.get(t):  # input-adjacent: the cut-out IS the model input
+            if input_mover_tensor is not None or len(cut.cut_out_tensors) > 1:
+                raise NotImplementedError(
+                    f'{cut.source_layer}: multiple / mixed input-adjacent operands are not supported '
+                    '(only a single-input layer whose input is the model input).'
+                )
+            input_mover_tensor = t
+            continue
+        raise RuntimeError(
+            f'{cut.source_layer}: cut-out {t!r} did not materialize as a PLIO ofm or model-input ifm. '
+            'The physical plan and the recorded cut disagree.'
+        )
+
+    # every ofm operand group must have the same port count as the output. Port counts follow the
+    # producers' output sharding (each operand's CAS_NUM) and the consumer's input sharding
+    # (CAS_LENGTH); reject a mismatch. (An input-adjacent operand is mover-fed on exactly n_out
+    # streams by construction, so it needs no such check.)
     n_out = len(in_ports)
-    for tname, group in zip(cut.cut_out_tensors, out_groups):
+    for tname, group in zip((t for t in cut.cut_out_tensors if t != input_mover_tensor), out_groups):
         if len(group) != n_out:
             raise NotImplementedError(
                 f'{cut.source_layer}: operand {tname!r} arrives on {len(group)} PLIO port(s) but the '
@@ -147,7 +179,7 @@ def _kernel_spec(ctx, layout, cut) -> PLKernelSpec:
 
     # All operands + the result share a shape here (elementwise/reduction), so beats/stream agree.
     beats = _beats_per_iter(cut.source_layer, 'PL->AIE', ctx, in_ports)
-    for tname, group in zip(cut.cut_out_tensors, out_groups):
+    for tname, group in zip((t for t in cut.cut_out_tensors if t != input_mover_tensor), out_groups):
         b = _beats_per_iter(cut.source_layer, f'AIE->PL[{tname}]', ctx, group)
         if b != beats:
             # Caught here rather than in hw_emu, where a volume mismatch presents as an unexplained hang.
@@ -176,6 +208,7 @@ def _kernel_spec(ctx, layout, cut) -> PLKernelSpec:
         beats_per_iter=beats,
         cpp_template=f'{_COMPUTE_TEMPLATE_DIR}/{_HLS4ML_KERNEL}.cpp.jinja',
         cfg_template=f'{_COMPUTE_TEMPLATE_DIR}/{_HLS4ML_KERNEL}.cfg.jinja',
+        input_mover_tensor=input_mover_tensor,
     )
 
 
