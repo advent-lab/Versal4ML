@@ -28,6 +28,15 @@ class LegalizeMemtilePortLimits(AIEPass):
         rewritten = []
         changed = False
         next_graph_input_port = 0
+        # Cut-in MULTICAST relay: a PL-cut output (cut-in) that fans out to several homogeneous AIE
+        # consumers (e.g. a LayerNorm output feeding attention q/k/v) is split by fanout into one
+        # entry per consumer, each a graph input. Without sharing, each grabs its own K ifm ports, so
+        # the cut-in demands (#consumers x K) PLIO streams -- which need not divide the tensor evenly
+        # (3 heads x cas_length over 256 tokens). Instead the fanout replicas of ONE cut-in tensor
+        # SHARE the same K ifm ports (the PL kernel emits K streams, the memtile broadcasts them to
+        # each consumer's buffer -- exactly how an on-chip producer's output multicasts to a fanout).
+        cut_in_names = set(ctx.ir.logical.cut_in_tensor_names())
+        shared_cutin_base: dict = {}
 
         for entry in state['entries']:
             self._validate_classified_entry(entry)
@@ -42,13 +51,32 @@ class LegalizeMemtilePortLimits(AIEPass):
             p = len(producer_ports)
             c = len(consumer_ports) if entry.consumers else p
             units = max((p + max_in - 1) // max_in, (c + max_out - 1) // max_out)
-            port_base = next_graph_input_port if entry.producer.node is None else 0
+            port_base = 0
             if entry.producer.node is None:
-                next_graph_input_port += p
+                # MULTICAST only: every consumer reads the WHOLE cut-in (consumer.tensor ==
+                # logical_tensor), so they can share the same K ifm ports. A SLICED cut-in (ln2 ->
+                # MLP row-groups; consumer.tensor is a sub-slice) must NOT share -- each row-group
+                # needs its own distinct ports for a different token band.
+                consumer = entry.single_consumer()
+                is_multicast = (
+                    entry.logical_tensor in cut_in_names
+                    and consumer is not None
+                    and consumer.tensor == entry.logical_tensor
+                )
+                prev = shared_cutin_base.get(entry.logical_tensor) if is_multicast else None
+                if prev is not None and prev[1] == p:
+                    # A later fanout replica of a multicast cut-in: reuse the shared ifm ports.
+                    port_base = prev[0]
+                else:
+                    port_base = next_graph_input_port
+                    next_graph_input_port += p
+                    if is_multicast:
+                        shared_cutin_base[entry.logical_tensor] = (port_base, p)
 
             if entry.producer.node is None:
                 descriptors = graph_input_port_descs(entry, ctx, port_base)
                 graph_input = GraphInputSpec(descriptors, graph_input_writer_port_descs(descriptors))
+                self._relay_full_boundary(entry, ctx, graph_input)
             else:
                 graph_input = None
 
@@ -113,6 +141,24 @@ class LegalizeMemtilePortLimits(AIEPass):
 
         state['entries'] = rewritten
         return changed
+
+    @staticmethod
+    def _relay_full_boundary(entry, ctx, graph_input) -> None:
+        """Re-multicast relay fix-up. When a cut-in graph input is sliced into row-groups (a PL
+        LayerNorm feeding a row-decomposed MLP), each consumer reads only its row-group, so the
+        writer descriptors inherit the ROW-GROUP boundary from ``describe_input_staging``. But the
+        PLIO ifm ports collectively carry the WHOLE cut-in the PL kernel emits, so their logical
+        ``io_boundary_dimension`` (host/beats view) must be the FULL cut-in tensor, not one group.
+        The per-port ``io_tiling_dimension`` already moves the correct sub-tile -- only the boundary
+        is wrong. Detected by the consumer reading a different tensor than the cut-in (a slice).
+        """
+        consumer = entry.single_consumer()
+        if consumer is None or consumer.tensor == entry.logical_tensor:
+            return  # a whole-tensor graph input (model input or unsliced cut-in): boundary is right
+        full_io_boundary = list(reversed(ctx.ir.logical.tensors[entry.logical_tensor].shape))
+        for desc in graph_input.writer_descriptors.values():
+            if len(desc['io_boundary_dimension']) == len(full_io_boundary):
+                desc['io_boundary_dimension'] = list(full_io_boundary)
 
     @staticmethod
     def _validate_classified_entry(entry) -> None:

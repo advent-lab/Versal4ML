@@ -231,6 +231,11 @@ def build_io_layout(model) -> IOLayout:
 
     inputs: Dict[str, List[IOPortLayout]] = {}
     outputs: Dict[str, List[IOPortLayout]] = {}
+    # A MULTICAST cut-in (one PL kernel output fanned to several AIE consumers) writes the SAME PLIO
+    # ifm port into each consumer's buffer, so the same (tensor, port) shows up on several buffers.
+    # It is still ONE physical PLIO stream -- dedupe by (tensor, port) so port counts / beats are
+    # correct (else N consumers would over-count the streams N-fold).
+    seen_ifm_ports: set = set()
 
     for buf in buffers:
         tensor = buf['tensor']
@@ -241,6 +246,9 @@ def build_io_layout(model) -> IOLayout:
             if writer['source_endpoint']['name'] != 'ifm':
                 continue
             port = int(writer['source_endpoint']['port'])
+            if (tensor, port) in seen_ifm_ports:
+                continue  # multicast cut-in: this PLIO stream was already counted
+            seen_ifm_ports.add((tensor, port))
             st = writer.get('staging')
             dtype = _dtype_from_plan(writer.get('dtype'))
             if st is None:

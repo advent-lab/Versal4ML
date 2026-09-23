@@ -42,6 +42,10 @@ class ExcisePLNodes(AIEPass):
 
         self._check_config(ctx, pl_nodes)
         self._check_not_consecutive(pl_nodes)
+        # Names of every layer going to the PL: used to reject a cut tensor that fans out to a
+        # SECOND PL cut (two PLIO taps off one tensor -- unsupported), while allowing fanout to
+        # ordinary on-chip AIE consumers (e.g. a residual add).
+        self._pl_names = {n.name for n in pl_nodes}
         for node in pl_nodes:
             self._excise(graph, node)
         return True
@@ -103,19 +107,25 @@ class ExcisePLNodes(AIEPass):
         # stage in front) with no fanout (not broadcast to AIE and PL at once).
         for in_tv in activations:
             producer = in_tv.producer
-            if producer is None or producer.is_placeholder:
+            # A placeholder producer (a folded concat/slice view, e.g. the MLP row-concat feeding
+            # head_ln) still MATERIALIZES a real buffer in transport, so it is a valid intermediate
+            # to cut against. Only a genuinely producer-less tensor (a true graph input) has no AIE
+            # stage in front -- reject that (input-adjacent offload is not wired here).
+            if producer is None:
                 raise ValueError(
                     f"{layer}: run_on='pl' requires an INTERMEDIATE layer, but its input {in_tv.name!r} "
                     'is a graph input -- there is no AIE stage in front of it to cut against. To source '
                     "the array from the fabric instead, use PLDataMoverMode='external_stream'."
                 )
-            # Fanout at the cut: collect._group_edges keys on consumer_group and a graph-output leg
-            # carries the 'graph_output' sentinel, so a shared feed is not yet validated.
-            if len(in_tv.consumers) != 1:
-                others = [c.name for c in in_tv.consumers if c is not node]
+            # Fanout at the cut IS allowed: the tensor keeps its on-chip consumers (_cut_node only
+            # drops THIS node) and is also marked a graph output, so collect.py emits both the
+            # producer->on-chip-consumer edge and the producer->graph_output (PLIO) edge. The only
+            # unsupported case is a feed shared with ANOTHER PL cut -- two PLIO taps off one tensor.
+            pl_others = [c.name for c in in_tv.consumers if c is not node and c.name in self._pl_names]
+            if pl_others:
                 raise NotImplementedError(
-                    f'{layer}: its input {in_tv.name!r} also feeds {others}. Broadcasting a cut tensor '
-                    'to the PL and to the AIE at the same time is not yet validated.'
+                    f'{layer}: its input {in_tv.name!r} also feeds PL layer(s) {pl_others}; a tensor '
+                    'feeding two PL cuts (two PLIO taps) is not supported.'
                 )
 
         if out_tv.name in graph.output_tensor_names:

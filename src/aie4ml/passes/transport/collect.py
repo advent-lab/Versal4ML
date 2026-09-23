@@ -14,6 +14,11 @@ class TransportCollector:
         self.ctx = ctx
 
     def collect(self, nodes: List[OpNode]) -> List[EdgeEntry]:
+        # Re-multicast relay: cut-in tensors sliced into row-groups get their graph-input PLIO
+        # writer count PINNED to K/G here (K = PL kernel shard count, G = #row-groups) so the memtile
+        # fans K writers out to the consumer's cascade columns instead of demanding one PLIO port per
+        # column. Keyed by cut-in tensor name; consumed in _group_edges.
+        self._graph_input_writer_counts: Dict[str, int] = {}
         return self._group_edges(self._collect_connections(nodes))
 
     def _collect_connections(self, nodes: List[OpNode]) -> List[Connection]:
@@ -144,6 +149,16 @@ class TransportCollector:
             producers,
             view_kind='slice',
         )
+        if producer is None:
+            # Slice of a GRAPH INPUT (a PL-cut tensor, e.g. a LayerNorm output that
+            # DecomposeMlpRows slices into MLP row-groups). There is no AIE producer to read
+            # ports from; instead the graph-input buffer is the full source tensor and this
+            # consumer reads a window of it. Compute the window (offset + full-buffer extent) in
+            # the CONSUMER's buffer coordinates so graph_input_port_descs can deliver the slice.
+            return self._graph_input_slice_connection(
+                consumer, slice_tensor, consumer_group, source_name,
+                int(slice_view['axis']), int(slice_view['start']), int(slice_view['extent']),
+            )
         ports, offset_base, buffer_dimension = self._slice_producer_ports(
             producer,
             source_name,
@@ -163,6 +178,45 @@ class TransportCollector:
             ),
             Endpoint(consumer, slice_tensor.name, consumer_group),
         )
+
+    def _graph_input_slice_connection(
+        self, consumer: OpNode, slice_tensor, consumer_group: str, source_name: str,
+        axis: int, start: int, extent: int,
+    ) -> Connection:
+        """A slice whose source is a graph input (a PL-cut tensor sliced into row-groups by
+        DecomposeMlpRows). Each row-group buffer holds THIS slice's tokens (not a window of the full
+        tensor). The PL kernel emits K row-partitioned output streams; a group covering extent tokens
+        is written by K/G of them (row-contiguous), then the memtile fans those K/G writers out to
+        the consumer's cascade columns. So logical_tensor is the cut-in (for PLIO/boundary
+        accounting) and producer_port_count is pinned to K/G (see _pin_relay_writer_count).
+        """
+        self._pin_relay_writer_count(source_name, extent)
+        return Connection(
+            source_name,
+            Endpoint(None, source_name, 'graph_input'),
+            Endpoint(consumer, slice_tensor.name, consumer_group),
+        )
+
+    def _pin_relay_writer_count(self, cut_in_name: str, extent: int) -> None:
+        """Pin the per-row-group PLIO writer count K/G for a sliced cut-in. K = PL kernel shard
+        count = the cut-out producer's output port count; G = full_tokens / extent (the row-group
+        count). Stored per cut-in tensor for _group_edges to apply."""
+        cut = next((c for c in self.ctx.ir.logical.pl_cuts if c.cut_in_tensor == cut_in_name), None)
+        if cut is None:
+            return
+        cut_out = cut.cut_out_tensors[0]
+        producer = self.ctx.ir.logical.tensors[cut_out].producer
+        if producer is None:
+            return
+        k = int(self._kernel_inst(producer).ports.outputs[cut_out].count)
+        full = int(self.ctx.ir.logical.tensors[cut_in_name].shape[-2])  # token axis of (b, tok, feat)
+        groups = max(1, full // int(extent))
+        if k % groups != 0:
+            raise NotImplementedError(
+                f'{cut_in_name}: PL kernel shard count {k} is not divisible by {groups} row-groups; '
+                'the re-multicast relay needs K/G whole streams per group.'
+            )
+        self._graph_input_writer_counts[cut_in_name] = k // groups
 
     def _slice_producer_ports(
         self, producer: OpNode, source_tensor: str, axis: int, start: int, extent: int
@@ -362,10 +416,16 @@ class TransportCollector:
             else:
                 e.consumers.append(c)
                 if c.producer.node is None:
-                    e.producer_port_count = max(
-                        e.producer_port_count,
-                        self._consumer_port_count(c.consumer),
-                    )
+                    pinned = self._graph_input_writer_counts.get(c.logical_tensor)
+                    if pinned is not None:
+                        # Re-multicast relay: K/G PLIO writers feed the memtile, which fans out to
+                        # the consumer's cascade columns -- do NOT bump to the consumer port count.
+                        e.producer_port_count = int(pinned)
+                    else:
+                        e.producer_port_count = max(
+                            e.producer_port_count,
+                            self._consumer_port_count(c.consumer),
+                        )
 
         return list(grouped.values())
 
@@ -398,10 +458,11 @@ class TransportCollector:
                 f'{logical_tensor}: {view_kind} source tensor {source_name!r} has no producer and is not a '
                 'declared graph input.'
             )
-        raise NotImplementedError(
-            f'{logical_tensor}: {view_kind} input {source_name!r} is a graph input; '
-            f'{view_kind}-backed graph-input legs are not implemented.'
-        )
+        # A view (slice) whose source is a graph input -- e.g. a PL-cut LayerNorm output (cut_in
+        # tensor) that DecomposeMlpRows then slices into MLP row-groups. There is no AIE producer;
+        # the graph input itself is the source. Signal that with a (None, 'graph_input') endpoint so
+        # the caller routes the slice as a windowed read of the graph-input buffer.
+        return (None, 'graph_input')
 
     def _kernel_inst(self, node):
         return self.ctx.ir.execution.get(node.name) if node else None
