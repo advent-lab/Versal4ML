@@ -170,11 +170,20 @@ def _one_of(cfg: Dict[str, Any], key: str, valid, default: str) -> None:
     cfg[key] = value
 
 
+# Clock for the offloaded PL COMPUTE kernels (softmax, LayerNorm, ...). They get their own clock
+# domain, separate from the PLIO/data-mover clock (PLClockFreqMHz, 312.5 MHz on the VEK280):
+# softmax_stable's routed multiply path is ~4.1 ns, so it misses 312.5 and 250 MHz but closes at
+# 200 MHz. v++ clocks the AI Engine IP per-domain and the shim does the CDC on each PLIO, so a
+# mixed-clock link needs no extra IP.
+DEFAULT_PL_COMPUTE_CLOCK_FREQ_MHZ = 200.0
+
+
 def normalize_pl_config(aie_config: Dict[str, Any]) -> Dict[str, Any]:
     _one_of(aie_config, 'Target', PL_TARGETS, 'aie')
     _one_of(aie_config, 'PLMemory', PL_MEMORIES, 'uram')
     _one_of(aie_config, 'PLDataMoverMode', PL_DATA_MOVER_MODES, 'benchmark')
     aie_config['EnablePLTiming'] = bool(aie_config.get('EnablePLTiming', False))
+    aie_config.setdefault('PLComputeClockFreqMHz', DEFAULT_PL_COMPUTE_CLOCK_FREQ_MHZ)
     return aie_config
 
 
@@ -706,6 +715,8 @@ def build_system_io(model_or_ctx) -> Dict[str, Any]:
         'platform': ctx.device.platform,
         'graph_name': 'dut',
         'pl_freq_hz': float(ctx.aie_config['PLClockFreqMHz']) * 1e6,
+        'pl_compute_freq_hz': float(
+            ctx.aie_config.get('PLComputeClockFreqMHz', DEFAULT_PL_COMPUTE_CLOCK_FREQ_MHZ)) * 1e6,
         'plio_width_bits': int(ctx.device.plio_width_bits),
         'pl_mem_impl': pl_mem_impl,
         'enable_pl_timing': enable_pl_timing,

@@ -190,6 +190,7 @@ class AIEBackend(Backend):
         part='xilinx_vek280_base_202520_1',
         plio_width_bits=None,
         pl_clock_freq_mhz=None,
+        pl_compute_clock_freq_mhz=None,
         batch_size=8,
         iterations=8,
         column_start=None,
@@ -249,6 +250,8 @@ class AIEBackend(Backend):
                 'SharedBufferNumBuffers': int(shared_buffer_num_buffers),
                 'PLIOWidthBits': plio_width,
                 'PLClockFreqMHz': pl_freq,
+                **({'PLComputeClockFreqMHz': float(pl_compute_clock_freq_mhz)}
+                   if pl_compute_clock_freq_mhz is not None else {}),
                 'BatchSize': batch_size,
                 'Iterations': iterations,
                 'Target': target,

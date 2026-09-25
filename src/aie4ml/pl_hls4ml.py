@@ -270,7 +270,8 @@ def _layernorm_kernel(ctx, mg, node, *, name, source_layer, beats_per_iter, shar
     # arrays and passes them to nnet::layernormalize internally, so the wrapper is pure data glue --
     # the same call-the-top flow works for any weighted op.
     # syn_freqhz over-constrains HLS (350 MHz) so the deep reduce/normalize datapath registers deeper
-    # and closes timing at the real 312.5 MHz PL clock (the DATAFLOW wrapper leaves latency headroom).
+    # and closes timing with margin at the kernel's own PL clock (PLComputeClockFreqMHz, system.cfg);
+    # the DATAFLOW wrapper leaves latency headroom.
     # Consumed by Makefile.jinja.
     return {**common, 'cpp_template': 'pl/compute/hls4ml_baked_weights.cpp.jinja',
             'hls_top': proj, 'hls_top_src': f'{proj}/firmware/{proj}.cpp',
