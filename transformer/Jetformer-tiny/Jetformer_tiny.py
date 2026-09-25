@@ -185,8 +185,8 @@ def build_vit_tiny(
 # cascades, which do not place. At 256 every split divides: attn·V K = 256/4 = 64,
 # Q·Kᵀ N = 256/4 = 64, LayerNorm rows = 256/4 = 64, MLP row groups = 256/2 = 128. The
 # ~14% extra compute buys an array-legal, exactly-tiled graph.
-SEQ_LEN = 128                      # input sequence length (mult of 32 -> softmax/tiling legal)
-SEQ_VALID = 128                    # all tokens valid (no padding; 128 tiles exactly)
+SEQ_LEN = 32                      # input sequence length (mult of 32 -> softmax/tiling legal)
+SEQ_VALID = 32                    # all tokens valid (no padding; 128 tiles exactly)
 EMBED_DIM = 32                   # d = NUM_HEADS * head_dim (32 = mult of 32 -> LayerNorm legal)
 NUM_HEADS = 2                    # head_dim = EMBED_DIM // NUM_HEADS = 16 (scale 1/4, power of 2)
 BATCH = 1
@@ -376,6 +376,9 @@ aie_model = hls4ml.converters.convert_from_keras_model(
     part=PLATFORM,
     column_start=COLUMN_START,
     shared_buffer_num_buffers=SHARED_BUFFER_NUM_BUFFERS,
+    # With the default keepout the 50 single-tile kernels need a 2x3 block each and the
+    # graph cannot be packed into 37x8; dropping it on the 24 attention head kernels fits ~29 columns.
+    attention_vertical_keepout=False,
     trace_ir=True,  # dump logical IR after every pass
     target='hardware',  # hardware | aie
     pl_memory='uram',  # uram | bram

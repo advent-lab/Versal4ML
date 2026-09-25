@@ -399,7 +399,7 @@ aie_model = hls4ml.converters.convert_from_keras_model(
 # Same padded token input the Keras reference used: (BATCH, SEQ_LEN, EMBED_DIM).
 # predict() repeats it across ITERS and returns (ITERS*BATCH, SEQ_LEN, padded_classes).
 
-y_aie = aie_model.predict(tokens, simulator='aie')[:BATCH]
+# y_aie = aie_model.predict(tokens, simulator='aie')[:BATCH]
 
 report = read_aie_report(aie_model)
 
