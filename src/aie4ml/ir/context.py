@@ -87,6 +87,11 @@ class DeviceSpec:
     # high-fanout shared buffers can exhaust it (aiecompiler 77-4352). Setting 1 halves
     # the BD demand and serializes those transfers.
     shared_buffer_num_buffers: int = 2
+    # Keep the default 1-row top/bottom placement keepout on the single-tile attention head
+    # kernels (score/ctx matmul, softmax). The keepout spreads them out for the router
+    # (aiecompiler 35-3166) but costs a 2x3 block per kernel; multi-head, multi-layer graphs
+    # can run out of array. False drops it for those kernels only.
+    attention_vertical_keepout: bool = True
     # Concrete Vitis FPGA part string (e.g. 'xcve2802-vsvh1760-2MP-e-S'), 
     part: str = ''
     # PL on-chip budget for the data mover preload buffers, as block geometry. The buffers are
@@ -137,6 +142,7 @@ class DeviceSpec:
             max_mem_mm2s_channels=int(cfg.get('MaxMemTileMM2SChannels', 6)),
             max_mem_s2mm_channels=int(cfg.get('MaxMemTileS2MMChannels', 6)),
             shared_buffer_num_buffers=int(cfg.get('SharedBufferNumBuffers', 2)),
+            attention_vertical_keepout=bool(cfg.get('AttentionVerticalKeepout', True)),
             part=str(cfg.get('Part', '') or ''),
             uram_total_bytes=int(uram.get('TotalBytes', 0)),
             uram_block_bytes=int(uram.get('BlockBytes', 0)),

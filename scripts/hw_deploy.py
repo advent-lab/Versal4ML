@@ -41,7 +41,7 @@ DEFAULT_SESSION = "board_run_hw"
 RUN_TIMEOUT = 60       # s to wait for host.exe to finish before declaring a hang
 COPY_TIMEOUT = 600     # s for the scp of the SD files
 REBOOT_SETTLE = 20     # s to let the board actually go down before polling for it
-REBOOT_WAIT = 240      # s to wait for the board to come back after reboot
+REBOOT_WAIT = 600      # s to wait for the board to come back after reboot (2026-09-23: 240 was too short after a power-cycle; the IP is re-read from the report file while polling)
 
 # ssh/scp options: auto-accept the board host key, never prompt (key-based), fail fast.
 SSH_OPTS = "-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10"

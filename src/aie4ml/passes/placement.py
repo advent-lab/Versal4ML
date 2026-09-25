@@ -536,6 +536,9 @@ def _build_graph(ctx, col_offset: int, row_offset: int) -> GraphSpec:
             raise RuntimeError(f'{node.name}: kernel variant did not provide a footprint.')
 
         rect = _coerce_rect(footprint)
+        # Opt-in: drop the vertical keepout on attention head kernels (see DeviceSpec).
+        if not ctx.device.attention_vertical_keepout and node.op_type in ('matmul', 'softmax'):
+            rect.keepout_top = rect.keepout_bottom = 0
 
         placement_hint = node.directives.get('placement', {})
         anchor: Optional[Tuple[int, int]] = None
@@ -1081,10 +1084,80 @@ def _place_graph_with_fallback(
     except PlacementInfeasibleError:
         log.warning(
             'AIE placement: bounded search (candidate_limit=%d) found no feasible placement; '
-            'retrying with exact search.',
+            'trying MILP packing.',
             candidate_limit,
         )
-        return _bnb_place_graph(graph, W, H, lam, mu, None, heuristics, max_states)
+    placed = _milp_place_graph(graph, W, H, mu)
+    if placed is not None:
+        return placed
+    log.warning('AIE placement: MILP packing found no placement; retrying with exact search.')
+    return _bnb_place_graph(graph, W, H, lam, mu, None, heuristics, max_states)
+
+
+def _milp_place_graph(graph: GraphSpec, W: int, H: int, mu: float, time_limit: float = 300.0):
+    """Place every kernel at once as an exact packing MILP; None if infeasible or timed out.
+
+    One binary per (kernel, position); each grid cell is covered by at most one
+    keepout-expanded box, which is exactly "no pair conflicts" under _rects_conflict.
+    The direct-left-bank-reuse exemption is not modelled, so this is slightly stricter
+    than _feasible and every solution it returns is legal. The DFS dies on tightly
+    packed graphs because it commits kernels one at a time; this sees the whole grid.
+
+    ponytail: wire cost is approximated by pulling each kernel toward a column set by
+    its topological rank (keeps layers flowing left to right), not by true edge lengths.
+    Swap in per-edge |dx| variables if routing suffers.
+    """
+    import numpy as np
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import coo_matrix
+
+    names = list(graph.order)
+    last = max(1, len(names) - 1)
+    cands: List[Placed] = []
+    rows: List[int] = []
+    cols: List[int] = []
+    cost: List[float] = []
+    for k, name in enumerate(names):
+        spec = graph.specs[name]
+        if spec.anchor is not None:
+            positions = [spec.anchor]
+        else:
+            x0, x1 = spec.x_range or (0, W - spec.rect.w)
+            y0, y1 = spec.y_range or (0, H - spec.rect.h)
+            positions = [(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
+        target_x = k / last * (W - spec.rect.w)
+        for x, y in positions:
+            p = Placed(name=name, x=x, y=y, rect=spec.rect)
+            if not _in_bounds(p, W, H):
+                continue
+            j = len(cands)
+            cands.append(p)
+            cost.append(abs(x - target_x) + mu * y)
+            bx0, bx1, by0, by1 = _expanded_box(p)
+            for cx in range(bx0, min(bx1, W - 1) + 1):
+                for cy in range(by0, min(by1, H - 1) + 1):
+                    rows.append(cx * H + cy)
+                    cols.append(j)
+            rows.append(W * H + k)  # assignment row: kernel k placed exactly once
+            cols.append(j)
+    if not cands:
+        return None
+
+    n_rows = W * H + len(names)
+    A = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(n_rows, len(cands))).tocsr()
+    lb = np.r_[np.zeros(W * H), np.ones(len(names))]
+    ub = np.ones(n_rows)
+    res = milp(
+        np.asarray(cost),
+        constraints=LinearConstraint(A, lb, ub),
+        integrality=np.ones(len(cands)),
+        bounds=Bounds(0, 1),
+        options={'time_limit': time_limit},
+    )
+    if res.x is None:
+        log.warning('AIE placement: MILP packing: %s', res.message)
+        return None
+    return {cands[j].name: cands[j] for j in np.flatnonzero(res.x > 0.5)}
 
 
 def _place_disjoint_fanout(

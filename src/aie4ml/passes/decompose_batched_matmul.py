@@ -287,6 +287,9 @@ class DecomposeBatchedMatmul(AIEPass):
             'layer_class': 'MatMul',
             'use_bias': False,
             'input_roles': ['lhs', 'rhs'],
+            # Contraction (K) and output-feature (N) extents, as the Dense/Dot frontend path sets them.
+            'n_in': int(lhs.shape[-1]),
+            'n_out': int(out_shape[-1]),
         })
         if directives:
             node.directives.update({k: dict(v) if isinstance(v, dict) else v for k, v in directives.items()})
