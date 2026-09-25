@@ -4,6 +4,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ...ir import OpNode
 from ...op_impls.utils.tensor_view import map_view_axis
+from .boundary import row_complete_writer_count
 from .model import Connection, EdgeEntry, Endpoint
 
 
@@ -422,9 +423,10 @@ class TransportCollector:
                         # the consumer's cascade columns -- do NOT bump to the consumer port count.
                         e.producer_port_count = int(pinned)
                     else:
-                        e.producer_port_count = max(
-                            e.producer_port_count,
-                            self._consumer_port_count(c.consumer),
+                        e.producer_port_count = row_complete_writer_count(
+                            self.ctx,
+                            c.logical_tensor,
+                            max(e.producer_port_count, self._consumer_port_count(c.consumer)),
                         )
 
         return list(grouped.values())

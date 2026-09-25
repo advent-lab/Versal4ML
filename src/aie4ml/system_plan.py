@@ -331,6 +331,7 @@ def _compute_kernel_entry(spec) -> Dict[str, Any]:
         # The writer runs the hls4ml slicer (pl_hls4ml.generate_pl_kernel) for compute kernels to
         # emit the op firmware and enrich these template_vars before rendering the AXIS wrapper.
         'is_hls4ml_compute': True,
+        'pl_compute_clock': True,  # runs on PLComputeClockFreqMHz (system.cfg [clock])
         'template_vars': {
             'kernel_name': spec.name,
             'source_layer': spec.source_layer,
@@ -343,6 +344,45 @@ def _compute_kernel_entry(spec) -> Dict[str, Any]:
     }
 
 
+def _pl_feed_mover_name(spec) -> str:
+    return f'{spec.name}_mm2s'
+
+
+def _pl_feed_mover_entry(spec, plio_width_bits: int) -> Dict[str, Any]:
+    """The DDR -> PL mover that feeds an INPUT-ADJACENT compute kernel (its input is the model
+    input, so no AIE stage produces it). It reads its own copy of the model input from DDR (row
+    bands, one per kernel input stream; see pack_host_data) independently of the model's mm2s,
+    which still feeds the AIE (e.g. the residual) -- two independent reads cannot couple the two
+    paths through backpressure.
+
+    It runs on the compute clock (it only feeds the compute kernel, so the link stays in one clock
+    domain) and sends its streams ONE AFTER ANOTHER: the compute wrapper drains s_in_0 completely
+    before s_in_1, so a lockstep sender would block on s_out_1 while the kernel waits on s_in_0.
+    """
+    beat_bytes = int(plio_width_bits) // 8
+    stream_bytes = int(spec.beats_per_iter) * beat_bytes
+    if stream_bytes % _DDR_WORD_BYTES != 0:
+        raise NotImplementedError(
+            f'{spec.source_layer}: {stream_bytes} B per input stream is not a multiple of '
+            f'{_DDR_WORD_BYTES} B/word; 512-bit per-stream padding is not yet supported.'
+        )
+    name = _pl_feed_mover_name(spec)
+    entry = _kernel_entry(
+        name,
+        _DEPLOYMENT_TEMPLATE_DIR,
+        {
+            'n_streams': int(spec.n_in),
+            'kernel_name': name,
+            'ifm_per_stream': stream_bytes // _DDR_WORD_BYTES,
+            'enable_pl_timing': False,  # tick_gen is owned by the model movers
+            'sequential_streams': True,
+        },
+        template_base='mm2s',
+    )
+    entry['pl_compute_clock'] = True
+    return entry
+
+
 def build_pl_plan(
     mode: str,
     ifm_tensors: List[Dict[str, int]],
@@ -352,6 +392,7 @@ def build_pl_plan(
     model_ifm_ports: List[int] | None = None,
     model_ofm_ports: List[int] | None = None,
     pl_kernels: List[Any] | None = None,
+    plio_width_bits: int = 128,
 ) -> Dict[str, Any]:
     """Describe the PL data path for a given ``PLDataMoverMode``: which kernels to emit,
     the v++ linker connectivity (``nk=`` / ``sc=``), and the host's timing wiring.
@@ -497,6 +538,7 @@ def build_pl_plan(
                 'ofm_movers': ofm_info,
             }
 
+        pl_feed_movers = []
         for spec in pl_kernels:
             kernels.append(_compute_kernel_entry(spec))
             nk.append(f'{spec.name}:1:{spec.name}')
@@ -504,6 +546,18 @@ def build_pl_plan(
                    for i, p in enumerate(spec.cut_out_ports)]
             sc += [f'{spec.name}.s_out_{i}:ai_engine_0.PLIO_ifm_{p}'
                    for i, p in enumerate(spec.cut_in_ports)]
+            if spec.is_input_adjacent:
+                feed = _pl_feed_mover_entry(spec, plio_width_bits)
+                kernels.append(feed)
+                nk.append(f"{feed['name']}:1:{feed['name']}")
+                sc += [f"{feed['name']}.s_out_{i}:{spec.name}.s_in_{i}" for i in range(spec.n_in)]
+                pl_feed_movers.append(
+                    {'name': feed['name'], 'n_streams': int(spec.n_in), 'kernel': spec.name,
+                     'ifm_per_stream': int(feed['context']['ifm_per_stream'])}
+                )
+        # DDR -> PL movers for input-adjacent compute kernels, index-aligned with data.h's
+        # pl_feed<i>_packed (host_data_context).
+        host['pl_feed_movers'] = pl_feed_movers
         host['compute_kernels'] = [
             {'name': s.name, 'n_in': s.n_in, 'n_out': s.n_out, 'source_layer': s.source_layer}
             for s in pl_kernels
@@ -680,8 +734,11 @@ def build_system_io(model_or_ctx) -> Dict[str, Any]:
         model_ifm_ports=boundary.model_ifm_ports,
         model_ofm_ports=boundary.model_ofm_ports,
         pl_kernels=boundary.kernels,
+        plio_width_bits=int(ctx.device.plio_width_bits),
     )
     enable_pl_timing = pl_plan['enable_pl_timing']
+    # Feed movers for input-adjacent PL kernels hold their own ping-pong buffers.
+    ifm_banks += [(m['n_streams'], m['ifm_per_stream']) for m in pl_plan['host'].get('pl_feed_movers', [])]
 
     # We need to provide each input with its own ping-pong depth: mover i (wired to PLIO_ifm_i) gets the depth
     # of the i-th input PLIO port
@@ -801,9 +858,19 @@ def _check_storage_width(port, tile) -> None:
         )
 
 
+def _pack_row_bands(arr: np.ndarray, n_streams: int) -> np.ndarray:
+    """DDR buffer for a feed mover: the tensor's rows (all axes but the last flattened) split into
+    ``n_streams`` contiguous bands, band s -> stream s -- the whole-row-per-stream layout a
+    row-complete PL kernel reads (ROWS_PER_STREAM rows of FEATS elements each)."""
+    rows = arr.reshape(-1, arr.shape[-1])
+    if rows.shape[0] % int(n_streams) != 0:
+        raise NotImplementedError(f'{rows.shape[0]} rows do not split evenly across {n_streams} streams.')
+    return _pack_ports_to_ddr(np.split(rows, int(n_streams)), int(n_streams))
+
+
 def pack_host_data(model_or_ctx, X=None):
-    """Return (ifm_packed, ifm_packed_tensors, ofm_size_words) for one iteration, in the data mover
-    DDR layout. ``ifm_packed`` is the combined buffer (benchmark's single mover); ``ifm_packed_tensors``
+    """Return (ifm_packed, ifm_packed_tensors, ofm_size_words, ofm_size_tensors, pl_feed_tensors)
+    for one iteration, in the data mover DDR layout. ``ifm_packed`` is the combined buffer (benchmark's single mover); ``ifm_packed_tensors``
     is one round-robin buffer per graph INPUT TENSOR (memory_stream's per-tensor mm2s movers each
     read one), ordered by the tensor's first PLIO port.
 
@@ -877,7 +944,16 @@ def pack_host_data(model_or_ctx, X=None):
             raise NotImplementedError(f'graph output {tname!r} is {obytes} B, not a multiple of 4 B (uint32 host buffer).')
         ofm_size_tensors.append(obytes // 4)
     ofm_size_words = sum(ofm_size_tensors)  # total (== the single tensor's size for benchmark/external)
-    return ifm_packed, ifm_packed_tensors, ofm_size_words, ofm_size_tensors
+
+    # One buffer per INPUT-ADJACENT PL kernel (== per feed mover, in pl_plan order): its copy of the
+    # model input as whole-row bands, one per kernel input stream.
+    pl_feed_tensors = []
+    for spec in bplan.kernels:
+        if spec.is_input_adjacent:
+            arr = prepared[spec.input_mover_tensor][0]
+            _check_storage_width(in_ports[0], arr)
+            pl_feed_tensors.append(_pack_row_bands(arr, spec.n_in))
+    return ifm_packed, ifm_packed_tensors, ofm_size_words, ofm_size_tensors, pl_feed_tensors
 
 
 def host_data_context(model_or_ctx, X=None) -> Dict[str, Any]:
@@ -887,7 +963,9 @@ def host_data_context(model_or_ctx, X=None) -> Dict[str, Any]:
     Python only prepares the values (masked to uint32); the writer renders
     ``templates/firmware/host/data.h.jinja``.
     """
-    ifm_packed, ifm_packed_tensors, ofm_size_words, ofm_size_tensors = pack_host_data(model_or_ctx, X)
+    ifm_packed, ifm_packed_tensors, ofm_size_words, ofm_size_tensors, pl_feed_tensors = pack_host_data(
+        model_or_ctx, X
+    )
     # One entry per input tensor (== per mm2s mover), index-aligned with pl_plan.host.ifm_movers.
     ifm_ports = [
         {'index': i, 'data': [int(v) & 0xFFFFFFFF for v in arr], 'size_words': int(len(arr))}
@@ -902,5 +980,10 @@ def host_data_context(model_or_ctx, X=None) -> Dict[str, Any]:
         'ifm_ports': ifm_ports,
         # Per-output-tensor sizes (memory_stream's per-tensor s2mm movers each write one).
         'ofm_ports': ofm_ports,
+        # Per-feed-mover buffers (input-adjacent PL kernels), index-aligned with pl_plan.host.pl_feed_movers.
+        'pl_feed_ports': [
+            {'index': i, 'data': [int(v) & 0xFFFFFFFF for v in arr], 'size_words': int(len(arr))}
+            for i, arr in enumerate(pl_feed_tensors)
+        ],
         'ofm_size_words': int(ofm_size_words),
     }

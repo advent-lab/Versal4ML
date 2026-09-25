@@ -71,6 +71,23 @@ static void send_plio(ap_uint<512> buf[N_IFM_STREAMS][MAX_IFM_512_PER_STREAM],
 {% if enable_pl_timing %}
         if (is_iter0) { emit_event(ev_first_send); }   // first PLIO_ifm beat of iter0
 {% endif %}
+{% if sequential_streams %}
+        // Streams are sent ONE AFTER ANOTHER (all of s_out_0, then s_out_1, ...): the PL compute
+        // kernel this mover feeds drains its inputs in that order, so a lockstep sender would block
+        // on s_out_1 while the kernel still waits on s_in_0.
+{% for s in range(n_streams) %}
+        for (int row = 0; row < rows_per_stream; row++) {
+            ap_uint<512> w = buf[{{ s }}][row];
+            for (int j = 0; j < 4; j++) {
+            #pragma HLS PIPELINE II=1
+                ap_axis<128, 0, 0, 0> x;
+                x.data = w.range((j + 1) * 128 - 1, j * 128); x.keep = -1;
+                x.last = (row == rows_per_stream - 1 && j == 3) ? 1 : 0;
+                s_out_{{ s }}.write(x);
+            }
+        }
+{% endfor %}
+{% else %}
         for (int row = 0; row < rows_per_stream; row++) {
 {% for s in range(n_streams) %}
             ap_uint<512> w{{ s }} = buf[{{ s }}][row];
@@ -86,6 +103,7 @@ static void send_plio(ap_uint<512> buf[N_IFM_STREAMS][MAX_IFM_512_PER_STREAM],
 {% endfor %}
             }
         }
+{% endif %}
 {% if enable_pl_timing %}
         if (is_iter0) { emit_event(ev_last_send); }    // last PLIO_ifm beat of iter0
 {% endif %}

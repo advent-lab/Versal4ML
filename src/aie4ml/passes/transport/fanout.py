@@ -4,6 +4,7 @@ import copy
 
 from ...ir import get_backend_context
 from ..base import AIEPass
+from .boundary import row_complete_writer_count
 
 
 class LegalizeFanoutEntries(AIEPass):
@@ -45,7 +46,9 @@ class LegalizeFanoutEntries(AIEPass):
                 if replica.producer.node is None and conn.consumer is not None:
                     inst = ctx.ir.execution.get(conn.consumer.node.name)
                     total = inst.ports.inputs[conn.consumer.tensor].count
-                    replica.producer_port_count = len(conn.consumer.selected_ports(total))
+                    replica.producer_port_count = row_complete_writer_count(
+                        ctx, entry.logical_tensor, len(conn.consumer.selected_ports(total))
+                    )
                 rewritten.append(replica)
 
         state['entries'] = rewritten

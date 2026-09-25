@@ -13,6 +13,7 @@ from ..utils import sanitize_identifier
 from .boundary import (
     graph_input_port_descriptor,
     graph_input_writer_port_descriptor,
+    row_band_descriptor,
 )
 from .collect import TransportCollector
 from .descriptors import localize_descriptor, localized_graph_io_descriptor
@@ -354,54 +355,11 @@ class _MemoryPlanMaterializer:
             return True
         return int(slice_dim) == int(inner)
 
-    def _cut_row_join_descriptor(self, base, buf_dims, slot, n_ports, access) -> Dict[str, Any]:
-        """Batch-split (row-complete) access for a PL-cut boundary buffer: each PLIO port carries
-        COMPLETE feature rows (shard along the batch/outer axis), not feature-halves. This is the
-        mem-tile transpose (feature-split write <-> batch-split PLIO) a reduction op (e.g. softmax)
-        needs; without it each PL stream would see half of every row. Reproduces, generically, the
-        hand edit in proj_softmax_pl_merge/src/graph_plan.h.
-        """
-        inner = base.get('inner_dimension')
-        outer = base.get('outer_dimension')
-        if inner is None or outer is None:
-            # Fallback for descriptors that omit the axis roles: on a 2-D boundary the batch axis
-            # (outer) is the larger dim; the feature axis (inner) the other.
-            outer = max(range(len(buf_dims)), key=lambda d: int(buf_dims[d]))
-            inner = next((d for d in range(len(buf_dims)) if d != outer), outer)
-        inner, outer = int(inner), int(outer)
-        # The flip keeps the inner (feature) axis FULL and shards the outer (batch) axis. That only
-        # works if the buffer actually holds the whole feature dimension; a feature-sharded cut buffer
-        # would silently deliver partial rows.
-        full = base.get('io_boundary_dimension')
-        if full is not None and int(buf_dims[inner]) != int(full[inner]):
-            raise NotImplementedError(
-                f'cut row-join needs the full feature axis in the buffer, but buffer inner dim '
-                f'{buf_dims[inner]} != full {full[inner]} (feature-sharded cut buffers unsupported).'
-            )
-        slice_outer = int(buf_dims[outer]) // int(n_ports)
-        tiling = list(buf_dims)
-        tiling[outer] = slice_outer  # full inner (all features), sliced outer (batch/n_ports)
-        offset = [0 for _ in buf_dims]
-        offset[outer] = int(slot) * slice_outer
-        traversal = [
-            {'dimension': outer, 'stride': tiling[outer], 'wrap': 1},
-            {'dimension': inner, 'stride': tiling[inner], 'wrap': 1},
-        ]
-        desc = {
-            'access': access,
-            'buffer_dimension': list(buf_dims),
-            'tiling_dimension': list(tiling),
-            'io_tiling_dimension': list(tiling),
-            'io_boundary_dimension': list(buf_dims),
-            'offset': offset,
-            'tile_traversal': traversal,
-            'slice_dimension': outer,
-            'inner_dimension': inner,
-            'outer_dimension': outer,
-        }
-        if access == 'read':
-            desc['boundary_dimension'] = list(buf_dims)
-        return desc
+    @staticmethod
+    def _cut_row_join_descriptor(base, buf_dims, slot, n_ports, access) -> Dict[str, Any]:
+        """Batch-split (row-complete) access for a PL-cut boundary buffer (see row_band_descriptor).
+        Reproduces, generically, the hand edit in proj_softmax_pl_merge/src/graph_plan.h."""
+        return row_band_descriptor(base, buf_dims, slot, n_ports, access)
 
     def _graph_output_reader_descriptor(
         self,

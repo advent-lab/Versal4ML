@@ -1,17 +1,118 @@
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Dict, List
 
 from .descriptors import rebase_descriptor_offset
 
 
+def _row_complete_cut_in(ctx, tensor: str) -> bool:
+    """True for the output of a PL op that reduces over features (softmax / LayerNorm): the PL
+    kernel emits COMPLETE rows per stream, so the memtile reassembles it from row bands."""
+    return any(cut.cut_in_tensor == tensor and cut.reduces_features for cut in ctx.ir.logical.pl_cuts)
+
+
+def row_complete_writer_count(ctx, tensor: str, count: int) -> int:
+    """PLIO writer count for a graph input, made to split the rows evenly when it is a row-complete
+    cut-in.
+
+    By default a graph input gets one writer per consumer input port. For a row-complete cut-in the
+    writers are row bands (each stream carries whole rows), so that count must divide the rows: a
+    LayerNorm feeding q/k/v whose consumers take 3 ports would put 256 / 3 = 85.33 rows on a stream,
+    splitting a row across two streams. Round up to the next divisor of the rows instead (256 -> 4).
+    The consumers still read with their own port count; the writers and readers of the memtile
+    buffer are independent (see row_band_writer_descs).
+    """
+    count = int(count)
+    if not _row_complete_cut_in(ctx, tensor):
+        return count
+    rows = int(math.prod(ctx.ir.logical.tensors[tensor].shape[:-1]))
+    limit = int(ctx.device.max_mem_in_ports)
+    for k in range(count, limit + 1):
+        if rows % k == 0:
+            return k
+    raise NotImplementedError(
+        f'{tensor}: {rows} rows cannot be split evenly across {count}..{limit} PLIO streams '
+        '(the memtile input-port limit); a row-complete PL cut needs whole rows per stream.'
+    )
+
+
+def row_band_descriptor(base, buf_dims, slot: int, n_ports: int, access: str) -> Dict[str, Any]:
+    """Batch-split (row-complete) access for a PL-cut boundary buffer: port ``slot`` of ``n_ports``
+    carries COMPLETE feature rows (a band of the outer/batch axis), not a feature slice. This is the
+    mem-tile transpose (feature-split kernel access <-> batch-split PLIO) a reduction op (e.g.
+    softmax, LayerNorm) needs; without it each PL stream would see part of every row.
+    """
+    inner = base.get('inner_dimension')
+    outer = base.get('outer_dimension')
+    if inner is None or outer is None:
+        # Fallback for descriptors that omit the axis roles: on a 2-D boundary the batch axis
+        # (outer) is the larger dim; the feature axis (inner) the other.
+        outer = max(range(len(buf_dims)), key=lambda d: int(buf_dims[d]))
+        inner = next((d for d in range(len(buf_dims)) if d != outer), outer)
+    inner, outer = int(inner), int(outer)
+    # The flip keeps the inner (feature) axis FULL and shards the outer (batch) axis. That only
+    # works if the buffer actually holds the whole feature dimension; a feature-sharded cut buffer
+    # would silently deliver partial rows.
+    full = base.get('io_boundary_dimension')
+    if full is not None and int(buf_dims[inner]) != int(full[inner]):
+        raise NotImplementedError(
+            f'cut row-join needs the full feature axis in the buffer, but buffer inner dim '
+            f'{buf_dims[inner]} != full {full[inner]} (feature-sharded cut buffers unsupported).'
+        )
+    if int(buf_dims[outer]) % int(n_ports) != 0:
+        raise NotImplementedError(
+            f'cut row-join: {buf_dims[outer]} rows do not split evenly across {n_ports} PLIO ports.'
+        )
+    slice_outer = int(buf_dims[outer]) // int(n_ports)
+    tiling = list(buf_dims)
+    tiling[outer] = slice_outer  # full inner (all features), sliced outer (batch/n_ports)
+    offset = [0 for _ in buf_dims]
+    offset[outer] = int(slot) * slice_outer
+    traversal = [
+        {'dimension': outer, 'stride': tiling[outer], 'wrap': 1},
+        {'dimension': inner, 'stride': tiling[inner], 'wrap': 1},
+    ]
+    desc = {
+        'access': access,
+        'buffer_dimension': list(buf_dims),
+        'tiling_dimension': list(tiling),
+        'io_tiling_dimension': list(tiling),
+        'io_boundary_dimension': list(buf_dims),
+        'offset': offset,
+        'tile_traversal': traversal,
+        'slice_dimension': outer,
+        'inner_dimension': inner,
+        'outer_dimension': outer,
+    }
+    if access == 'read':
+        desc['boundary_dimension'] = list(buf_dims)
+    return desc
+
+
+def row_band_writer_descs(read_descs: Dict[int, Dict[str, Any]], port_base: int, count: int):
+    """``count`` row-band writer descriptors (graph ports port_base..+count) over the buffer the
+    consumer reads. Used when a row-complete cut-in's writer count differs from its consumer's
+    port count (row_complete_writer_count), so the writers cannot mirror the reader descriptors."""
+    base = read_descs[min(read_descs)]
+    buf_dims = list(base['buffer_dimension'])
+    return {
+        int(port_base) + slot: row_band_descriptor(base, buf_dims, slot, count, 'write')
+        for slot in range(int(count))
+    }
+
+
 def graph_input_port_descs(entry, ctx, port_base: int) -> Dict[int, Dict[str, Any]]:
+    """Reader descriptors of a graph input's memtile buffer, keyed by graph port (port_base + the
+    consumer's local port). The writer count may exceed the reader count only for a row-complete
+    cut-in, whose writers are row bands built separately (row_band_writer_descs)."""
     consumer = entry.single_consumer()
     inst = ctx.ir.execution.get(consumer.node.name)
     consumer_ports = consumer.selected_ports(inst.ports.inputs[consumer.tensor].count)
     count = len(consumer_ports)
-    if count != int(entry.producer_port_count):
+    rebalanced = _row_complete_cut_in(ctx, entry.logical_tensor) and int(entry.producer_port_count) != count
+    if count != int(entry.producer_port_count) and not rebalanced:
         raise ValueError(
             f'{entry.logical_tensor}: graph-input producer_ports must match consumer port count '
             f'({entry.producer_port_count} != {count}).'

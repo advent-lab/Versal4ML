@@ -19,9 +19,9 @@ sc={{ entry }}
 [clock]
 # Match pl-freq in aie.cfg ({{ "%.1f"|format(pl_freq_hz / 1e6) }} MHz)
 defaultFreqHz={{ pl_freq_hz|int }}
-{% set compute = pl_plan.kernels | selectattr('is_hls4ml_compute') | list %}
+{% set compute = pl_plan.kernels | selectattr('pl_compute_clock') | list %}
 {% if compute and pl_compute_freq_hz|int != pl_freq_hz|int %}
-# Offloaded PL compute kernels run on their own {{ "%.1f"|format(pl_compute_freq_hz / 1e6) }} MHz clock
+# Offloaded PL compute kernels (and their feed movers) run on their own {{ "%.1f"|format(pl_compute_freq_hz / 1e6) }} MHz clock
 # (PLComputeClockFreqMHz); the AI Engine shim does the clock-domain crossing on each PLIO.
 {% for k in compute -%}
 freqHz={{ pl_compute_freq_hz|int }}:{{ k.name }}

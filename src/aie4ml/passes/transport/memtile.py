@@ -9,6 +9,7 @@ from .boundary import (
     graph_input_port_descs,
     graph_input_unit_box,
     graph_input_writer_port_descs,
+    row_band_writer_descs,
 )
 from .descriptors import localize_descriptor, rebase_descriptor_offset
 from .model import GraphInputSpec, TransportUnit
@@ -75,7 +76,13 @@ class LegalizeMemtilePortLimits(AIEPass):
 
             if entry.producer.node is None:
                 descriptors = graph_input_port_descs(entry, ctx, port_base)
-                graph_input = GraphInputSpec(descriptors, graph_input_writer_port_descs(descriptors))
+                if p == len(descriptors):
+                    writers = graph_input_writer_port_descs(descriptors)
+                else:
+                    # Row-complete cut-in whose writer count was rounded up to split the rows evenly
+                    # (row_complete_writer_count): the writers are row bands, not the reader layout.
+                    writers = row_band_writer_descs(descriptors, port_base, p)
+                graph_input = GraphInputSpec(descriptors, writers)
                 self._relay_full_boundary(entry, ctx, graph_input)
             else:
                 graph_input = None

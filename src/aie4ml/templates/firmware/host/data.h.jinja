@@ -14,6 +14,14 @@ static const int IFM{{ p.index }}_SIZE_WORDS = {{ p.size_words }};
 static const uint32_t ifm{{ p.index }}_packed[IFM{{ p.index }}_SIZE_WORDS] = { {{ p.data | join(', ') }} };
 {% endfor %}
 {% endif %}
+{% if pl_feed_ports %}
+
+// Per-feed-mover buffers: the model input as whole-row bands for each input-adjacent PL kernel.
+{% for p in pl_feed_ports %}
+static const int PL_FEED{{ p.index }}_SIZE_WORDS = {{ p.size_words }};
+static const uint32_t pl_feed{{ p.index }}_packed[PL_FEED{{ p.index }}_SIZE_WORDS] = { {{ p.data | join(', ') }} };
+{% endfor %}
+{% endif %}
 {% if ofm_ports is defined %}
 
 // Per-output-tensor sizes: memory_stream's per-tensor s2mm movers each write one buffer (device

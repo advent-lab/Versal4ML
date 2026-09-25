@@ -166,6 +166,15 @@ int main(int argc, char* argv[])
     printf("Input[{{ loop.index0 }}] ({{ mover.name }}) memory virtual addr 0x%px\n", (void*)in_bomapped{{ loop.index0 }});
     in_bohdl{{ loop.index0 }}.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 {% endfor %}
+{% for mover in pl_plan.host.pl_feed_movers %}
+    // Feed buffer for {{ mover.kernel }} (input-adjacent PL kernel): data.h::pl_feed{{ loop.index0 }}_packed.
+    auto feed_bohdl{{ loop.index0 }}    = xrt::bo(device, n_iter * PL_FEED{{ loop.index0 }}_SIZE_WORDS * sizeof(uint32_t), 0, 0);
+    auto feed_bomapped{{ loop.index0 }} = feed_bohdl{{ loop.index0 }}.map<uint32_t*>();
+    for (int it = 0; it < n_iter; it++) {
+        memcpy(feed_bomapped{{ loop.index0 }} + (size_t)it * PL_FEED{{ loop.index0 }}_SIZE_WORDS, pl_feed{{ loop.index0 }}_packed, PL_FEED{{ loop.index0 }}_SIZE_WORDS * sizeof(uint32_t));
+    }
+    feed_bohdl{{ loop.index0 }}.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+{% endfor %}
 {% else %}
     // external_stream: no host input buffer -- traffic_gen generates the input stream on-chip.
     // sizeIn is still passed to traffic_gen so it knows how many words/iteration to emit.
@@ -212,6 +221,9 @@ int main(int argc, char* argv[])
     auto tick_gen_khdl = xrt::kernel(device, xclbin_uuid, "tick_gen",
                                      xrt::kernel::cu_access_mode::exclusive);
 {% endif %}
+{% for mover in pl_plan.host.pl_feed_movers %}
+    auto {{ mover.name }}_khdl = xrt::kernel(device, xclbin_uuid, "{{ mover.name }}");
+{% endfor %}
 {% for k in pl_plan.host.compute_kernels %}
     // PL compute kernel for the offloaded '{{ k.source_layer }}' layer. The AIE graph is cut here:
     // AIE -> PLIO_ofm -> {{ k.name }} ({{ k.n_in }} in / {{ k.n_out }} out) -> PLIO_ifm -> AIE.
@@ -298,7 +310,14 @@ int main(int argc, char* argv[])
     auto {{ mover.name }}_rhdl = {{ mover.name }}_khdl(in_bohdl{{ loop.index0 }}, {{ (['nullptr'] * mover.n_streams) | join(', ') }}{% if enable_pl_timing %},
                                nullptr, nullptr{% endif %}, sizeIn{{ loop.index0 }}, n_iter);
 {% endfor %}
+{% for mover in pl_plan.host.pl_feed_movers %}
+    //   {{ mover.name }}: (mem_in, s_out_0..{{ mover.n_streams - 1 }}, size_in, n_iter)  -- feeds {{ mover.kernel }}, no timing events
+    auto {{ mover.name }}_rhdl = {{ mover.name }}_khdl(feed_bohdl{{ loop.index0 }}, {{ (['nullptr'] * mover.n_streams) | join(', ') }}, PL_FEED{{ loop.index0 }}_SIZE_WORDS, n_iter);
+{% endfor %}
 {% for mover in pl_plan.host.ifm_movers %}
+    {{ mover.name }}_rhdl.wait();
+{% endfor %}
+{% for mover in pl_plan.host.pl_feed_movers %}
     {{ mover.name }}_rhdl.wait();
 {% endfor %}
 {% for mover in pl_plan.host.ofm_movers %}
