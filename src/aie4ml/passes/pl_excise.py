@@ -12,7 +12,8 @@ from .base import AIEPass
 # Ops that reduce over the feature axis and therefore need COMPLETE feature rows on the PL kernel
 # (each PLIO stream must carry whole rows, not feature-halves). Drives the mem-tile row-join in the
 # transport materialize pass. Elementwise ops (activations, add) are fine with the default split.
-_FEATURE_REDUCTION_OPS = frozenset({'softmax', 'layer_norm'})
+# A dense layer contracts over the input features, so every output needs the whole input row.
+_FEATURE_REDUCTION_OPS = frozenset({'softmax', 'layer_norm', 'dense'})
 
 
 class ExcisePLNodes(AIEPass):
