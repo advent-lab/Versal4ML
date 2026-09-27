@@ -1,4 +1,4 @@
-"""JetFormer-150P (JetFormer paper), single encoder block, for the AIE4ML flow.
+"""JetFormer-150P (JetFormer paper), NUM_ENCODERS encoder blocks, for the AIE4ML flow.
 
 Paper architecture (one encoder block; the paper stacks PAPER_DEPTH of them):
 
@@ -61,10 +61,11 @@ np.random.seed(42)
 tf.random.set_seed(42)
 
 PLATFORM = 'xilinx_vek280_base_202520_1'
-PROJECT_NAME = 'JetFormer_150P_1enc'
+PROJECT_NAME = 'JetFormer_150P'
 
 # ── Paper hyper-parameters ──
-PAPER_DEPTH = 3          # encoder blocks in the paper; built here: 1
+PAPER_DEPTH = 3          # encoder blocks in the paper
+NUM_ENCODERS = PAPER_DEPTH   # encoder blocks built (1 = the single-block variant)
 SEQ_VALID = 33           # 32 particles + CLS (paper variants: 9 / 17 / 33)
 D_MODEL = 64
 NUM_HEADS = 2
@@ -84,7 +85,7 @@ ITERS = 4
 COLUMN_START = 1
 SHARED_BUFFER_NUM_BUFFERS = 1
 
-PROJECT_NAME = f'{PROJECT_NAME}_s{SEQ_LEN}_d{D_MODEL}_h{NUM_HEADS}'
+PROJECT_NAME = f'{PROJECT_NAME}_{NUM_ENCODERS}enc_s{SEQ_LEN}_d{D_MODEL}_h{NUM_HEADS}'
 
 # ---- Quantizers ----
 KQ = quantized_bits(8, 0, alpha=1)   # kernels, [-1, 1)
@@ -153,18 +154,19 @@ def encoder_block(x, idx):
 def build_model():
     inp = tf.keras.Input(batch_size=BATCH, shape=(SEQ_LEN, D_MODEL), name='inp')
     x = QActivation(AQ, name='embed_q')(inp)
-    x = encoder_block(x, 0)
+    for i in range(NUM_ENCODERS):
+        x = encoder_block(x, i)
     # Head over every token (a single-token slice strands cascade ports on the AIE);
     # the host keeps row 0. The head BN is folded into this Dense.
     x = QDense(OUT_LANES, name='head', kernel_quantizer=KQ, bias_quantizer=BQ)(x)
     x = QActivation(SCQ, name='head_act')(x)
     out = Softmax(axis=-1, name='out_softmax')(x)
-    return Model(inp, out, name='jetformer_1enc')
+    return Model(inp, out, name=f'jetformer_{NUM_ENCODERS}enc')
 
 
 def init_inference_weights(model):
     """Make the rewrites concrete: diagonal BN affine, 1/sqrt(d) fold into W_q."""
-    for i in range(1):
+    for i in range(NUM_ENCODERS):
         bn = model.get_layer(f'enc{i}_ffn_bn')
         _, b = bn.get_weights()
         bn.set_weights([np.diag(np.random.uniform(0.5, 1.0, D_MODEL)).astype(np.float32), b])
@@ -207,9 +209,9 @@ def _pin(name, prec):
 
 
 # Attention softmaxes offloaded to the PL (one PL kernel per head after the split).
-PL_SOFTMAX = {'enc0_attn_softmax'}
+PL_SOFTMAX = {f'enc{i}_attn_softmax' for i in range(NUM_ENCODERS)}
 
-for i in range(1):
+for i in range(NUM_ENCODERS):
     for nm in ('q', 'k', 'v'):
         _pin(f'enc{i}_attn_{nm}', INT8)
         _pin(f'enc{i}_attn_{nm}_linear', INT8)

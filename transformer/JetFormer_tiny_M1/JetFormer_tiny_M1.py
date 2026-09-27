@@ -245,6 +245,10 @@ aie_model = hls4ml.converters.convert_from_keras_model(
     part=PLATFORM,
     column_start=COLUMN_START,
     shared_buffer_num_buffers=SHARED_BUFFER_NUM_BUFFERS,
+    # Default keepouts give every 1x1 kernel a 2x3 block; at this depth the graph then
+    # cannot be packed into 37x8 (MILP-proven). Dropping the vertical keepout on the
+    # attention head matmuls only makes it fit.
+    attention_vertical_keepout=False,
     trace_ir=True,
     target='hardware',                     # hardware | aie
     pl_memory='uram',                      # uram | bram
