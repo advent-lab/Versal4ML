@@ -111,9 +111,14 @@ def generate_pl_kernel(
         )
 
     layer = source_layer
-    node = getattr(mg, 'graph', {}).get(layer)
-    if node is None:
-        raise RuntimeError(f'PL offload: layer {layer!r} not found in the retained hls4ml ModelGraph.')
+    kw = dict(name=name, beats_per_iter=beats_per_iter, shards_per_input=shards_per_input, out_dir=out_dir)
+    cut = next((c for c in ctx.ir.logical.pl_cuts if c.source_layer == layer), None)
+    if cut is not None and cut.members:  # a SUBGRAPH: every member fused into one sub-model
+        steps = [(_hls_node(mg, member), _LAYER_BUILDERS[_op_key(_hls_node(mg, member))], qi)
+                 for member, qi in cut.members]
+        return _baked_kernel(ctx, mg, cut, steps, **kw)
+
+    node = _hls_node(mg, layer)
 
     opkey = _op_key(node)
     op = _OP_SPEC.get(opkey)
@@ -125,10 +130,11 @@ def generate_pl_kernel(
     if op['n_inputs'] != int(n_op_inputs):
         raise RuntimeError(f'{layer}: op {opkey!r} takes {op["n_inputs"]} input(s) but the cut has {n_op_inputs}.')
 
-    if op.get('io') == 'parallel':  # LayerNorm: io_parallel + baked gamma/beta (call-the-top)
-        build = _dense_layer if opkey == 'dense' else _layernorm_layer
-        return _baked_kernel(ctx, mg, node, build, name=name, source_layer=layer,
-                             beats_per_iter=beats_per_iter, shards_per_input=shards_per_input, out_dir=out_dir)
+    if op.get('io') == 'parallel':  # LayerNorm / Dense: io_parallel + baked parameters (call-the-top)
+        if cut is None:
+            raise RuntimeError(f'no PL cut recorded for layer {layer!r}')
+        steps = [(node, _LAYER_BUILDERS[opkey], ctx.ir.logical.tensors[cut.cut_in_tensor].precision)]
+        return _baked_kernel(ctx, mg, cut, steps, **kw)
 
     log = ctx.ir.logical
     # TODO(pl-offload): the cut is matched by source_layer, which is AMBIGUOUS when one source
@@ -227,7 +233,7 @@ def _layernorm_layer(node, layer, in_name, feat, in_qi, out_qi):
     ln = {'class_name': 'LayerNormalization', 'name': layer, 'inputs': [in_name], 'outputs': [layer],
           'n_in': feat, 'seq_len': 1, 'epsilon': 1e-3,
           'gamma_data': gamma, 'beta_data': beta, 'scale_data': gamma, 'bias_data': beta}
-    return [1, feat], ln, {'result': _format_quant_intent(out_qi)}, 'Latency'
+    return [1, feat], ln, {'Precision': {'result': _format_quant_intent(out_qi)}}, 'Latency'
 
 
 def _dense_layer(node, layer, in_name, feat, in_qi, out_qi):
@@ -258,45 +264,66 @@ def _dense_layer(node, layer, in_name, feat, in_qi, out_qi):
              'bias_quantizer': node.get_attr('bias_quantizer')}
     precision = {'result': _format_quant_intent(out_qi, modes=True),
                  'accum': f'fixed<{acc_int + acc_frac},{acc_int}>'}
-    return [feat], dense, precision, 'Resource'
+    return [feat], dense, {'Precision': precision}, 'Resource'
 
 
-def _baked_kernel(ctx, mg, node, build, *, name, source_layer, beats_per_iter, shards_per_input, out_dir):
-    """Weighted PL kernel (LayerNorm, Dense): io_parallel hls4ml sub-model over ONE row, with its
-    parameters BAKED into the .xo via the hls4ml-generated top (call-the-top). ``build`` returns the
-    op's (input_shape, layer dict, precision config, strategy)."""
+def _softmax_layer(node, layer, in_name, feat, in_qi, out_qi):
+    """hls4ml Softmax over one row, io_parallel (used inside a subgraph; a standalone PL softmax
+    uses the streaming nnet::softmax path instead). Same implementation and tables as that path."""
+    sm = {'class_name': 'Softmax', 'name': layer, 'inputs': [in_name], 'outputs': [layer],
+          'activation': 'softmax', 'axis': -1, 'n_in': feat}
+    config = {'Precision': {'result': _format_quant_intent(out_qi)}, 'implementation': 'stable',
+              'exp_table_t': 'fixed<18,8,RND,SAT>', 'inv_table_t': 'fixed<18,8,RND,SAT>'}
+    return [feat], sm, config, 'Latency'
+
+
+_LAYER_BUILDERS = {'dense': _dense_layer, 'layer_norm': _layernorm_layer, 'softmax': _softmax_layer}
+
+
+def _hls_node(mg, layer):
+    node = getattr(mg, 'graph', {}).get(layer)
+    if node is None:
+        raise RuntimeError(f'PL offload: layer {layer!r} not found in the retained hls4ml ModelGraph.')
+    return node
+
+
+def _baked_kernel(ctx, mg, cut, steps, *, name, beats_per_iter, shards_per_input, out_dir):
+    """io_parallel PL kernel over ONE row: a chain of hls4ml layers with their parameters BAKED into
+    the .xo via the hls4ml-generated top (call-the-top). One step for a weighted layer (LayerNorm,
+    Dense); several for a subgraph cut. ``steps`` = [(hls4ml node, layer builder, output precision)];
+    each builder returns the op's (input_shape, layer dict, layer config, strategy)."""
     from hls4ml.model.graph import ModelGraph
 
-    layer = source_layer
     log = ctx.ir.logical
-    cut = next((c for c in log.pl_cuts if c.source_layer == layer), None)
-    if cut is None:
-        raise RuntimeError(f'no PL cut recorded for layer {layer!r}')
-
-    full_feat = int(node.get_input_variable().shape[-1])
+    first = steps[0][0]
+    full_feat = int(first.get_input_variable().shape[-1])
     per_stream_feat = full_feat if cut.reduces_features else full_feat // int(shards_per_input)
     lane_bits = int(cut.width)
     if per_stream_feat * lane_bits > _FIFO_MAX_BITS:
         raise NotImplementedError(
-            f'{layer}: per-stream array {per_stream_feat}x{lane_bits} > {_FIFO_MAX_BITS}-bit FIFO limit.'
+            f'{cut.source_layer}: per-stream array {per_stream_feat}x{lane_bits} > {_FIFO_MAX_BITS}-bit FIFO limit.'
         )
 
-    in_qi = log.tensors[cut.cut_out_tensors[0]].precision
-    out_qi = log.tensors[cut.cut_in_tensor].precision
     proj = f'{name}_hls'
     proj_dir = Path(out_dir) / 'pl' / proj
-    in_name = f'{layer}_in0'
-    input_shape, op_layer, precision, strategy = build(node, layer, in_name, per_stream_feat, in_qi, out_qi)
+    in_name = f'{cut.source_layer}_in0'
+    in_qi = log.tensors[cut.cut_out_tensors[0]].precision
+    layer_cfg = {in_name: {'Precision': {'result': _format_quant_intent(in_qi)}}}
+    layers, prev, prev_qi, input_shape = [], in_name, in_qi, None
+    for node, build, out_qi in steps:
+        shape, op_layer, config, strategy = build(node, node.name, prev, per_stream_feat, prev_qi, out_qi)
+        input_shape = input_shape or shape
+        layer_cfg[node.name] = {**config, 'Strategy': strategy, 'ReuseFactor': _pl_reuse_factor(mg, node)}
+        layers.append(op_layer)
+        prev, prev_qi = node.name, out_qi
     sub_cfg = {
         'OutputDir': str(proj_dir), 'ProjectName': proj, 'Backend': 'Vitis', 'Part': _pl_part(ctx),
         'IOType': 'io_parallel',
-        'HLSConfig': {'Model': {'Precision': 'fixed<16,6>', 'ReuseFactor': _pl_reuse_factor(mg, node),
-                                'Strategy': strategy},
-                      'LayerName': {in_name: {'Precision': {'result': _format_quant_intent(in_qi)}},
-                                    layer: {'Precision': precision}}},
+        'HLSConfig': {'Model': {'Precision': 'fixed<16,6>', 'ReuseFactor': 1, 'Strategy': 'Latency'},
+                      'LayerName': layer_cfg},
     }
     input_layer = {'class_name': 'InputLayer', 'name': in_name, 'input_shape': input_shape, 'outputs': [in_name]}
-    sub = ModelGraph.from_layer_list(sub_cfg, [input_layer, op_layer], inputs=[in_name], outputs=[layer])
+    sub = ModelGraph.from_layer_list(sub_cfg, [input_layer, *layers], inputs=[in_name], outputs=[prev])
     sub.write()
 
     cfg_name = _config_struct_name(proj_dir / 'firmware' / 'parameters.h')
