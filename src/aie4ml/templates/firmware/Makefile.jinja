@@ -146,8 +146,8 @@ analyze:
 
 {% if is_hardware %}
 # ---------- Hardware: on-board (hw) and emulation (hw_emu) ----------
-hw:     aiecom kernels xsa_hw     host package_hw
-hw_emu: aiecom kernels xsa_hw_emu host package_hw_emu
+hw:     {% if not pl_only %}aiecom {% endif %}kernels xsa_hw     host package_hw
+hw_emu: {% if not pl_only %}aiecom {% endif %}kernels xsa_hw_emu host package_hw_emu
 
 # ---------- PL kernels (HLS data movers -> .xo) ----------
 kernels: guard-PLATFORM_REPO_PATHS
@@ -156,12 +156,12 @@ kernels: guard-PLATFORM_REPO_PATHS
 {% endfor %}
 
 # ---------- XSA (link PL .xo + AIE graph) ----------
-xsa_hw: guard-PLATFORM_REPO_PATHS $(LIBADF) $(KERNEL_XO)
-	$(VPP) -l -t hw --platform $(PLATFORM) $(KERNEL_XO) $(LIBADF) --save-temps -g --config $(CONFIG_FILE) -o $(PFM)_hw.xsa
+xsa_hw: guard-PLATFORM_REPO_PATHS {% if not pl_only %}$(LIBADF) {% endif %}$(KERNEL_XO)
+	$(VPP) -l -t hw --platform $(PLATFORM) $(KERNEL_XO) {% if not pl_only %}$(LIBADF) {% endif %}--save-temps -g --config $(CONFIG_FILE) -o $(PFM)_hw.xsa
 	@echo "COMPLETE: $(PFM)_hw.xsa (hw) created."
 
-xsa_hw_emu: guard-PLATFORM_REPO_PATHS $(LIBADF) $(KERNEL_XO)
-	$(VPP) -l -t hw_emu --platform $(PLATFORM) $(KERNEL_XO) $(LIBADF) --save-temps -g --config $(CONFIG_FILE) -o $(PFM)_hw_emu.xsa
+xsa_hw_emu: guard-PLATFORM_REPO_PATHS {% if not pl_only %}$(LIBADF) {% endif %}$(KERNEL_XO)
+	$(VPP) -l -t hw_emu --platform $(PLATFORM) $(KERNEL_XO) {% if not pl_only %}$(LIBADF) {% endif %}--save-temps -g --config $(CONFIG_FILE) -o $(PFM)_hw_emu.xsa
 	@echo "COMPLETE: $(PFM)_hw_emu.xsa (hw_emu) created."
 
 # ---------- Host (aarch64 cross-compile) ----------
@@ -181,9 +181,11 @@ package_hw: guard-PLATFORM_REPO_PATHS guard-IMAGE guard-ROOTFS
 		--package.image_format=ext4 \
 		--package.boot_mode=sd \
 		--package.kernel_image=$(IMAGE) \
+{% if not pl_only %}
 		--package.defer_aie_run \
+{% endif %}
 		--package.out_dir $(OUTPUT_DIR) \
-		--package.sd_file $(OUTPUT_DIR)/host.exe $(PFM)_hw.xsa $(LIBADF)
+		--package.sd_file $(OUTPUT_DIR)/host.exe $(PFM)_hw.xsa{{ '' if pl_only else ' $(LIBADF)' }}
 	@echo "COMPLETE: hw package created."
 
 package_hw_emu: guard-PLATFORM_REPO_PATHS guard-IMAGE guard-ROOTFS
@@ -194,9 +196,11 @@ package_hw_emu: guard-PLATFORM_REPO_PATHS guard-IMAGE guard-ROOTFS
 		--package.image_format=ext4 \
 		--package.boot_mode=sd \
 		--package.kernel_image=$(IMAGE) \
+{% if not pl_only %}
 		--package.defer_aie_run \
+{% endif %}
 		--package.out_dir $(OUTPUT_DIR) \
-		--package.sd_file $(OUTPUT_DIR)/host.exe $(PFM)_hw_emu.xsa $(LIBADF)
+		--package.sd_file $(OUTPUT_DIR)/host.exe $(PFM)_hw_emu.xsa{{ '' if pl_only else ' $(LIBADF)' }}
 	@echo "COMPLETE: hw_emu package created."
 
 # ---------- Run hw_emu ----------

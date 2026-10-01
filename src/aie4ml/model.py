@@ -63,10 +63,13 @@ class AIEModel:
         except RuntimeError as exc:
             raise RuntimeError(f'"{source}": {exc}') from exc
 
+    def _pl_only(self) -> bool:
+        return str(self.context.aie_config.get('Target', 'aie')).lower() == 'pl'
+
     def _ensure_runtime_plan(self) -> None:
         ctx = self.context
-        if ctx.ir.physical.plan and ctx.ir.physical.placements:
-            return
+        if self._pl_only() or (ctx.ir.physical.plan and ctx.ir.physical.placements):
+            return  # target='pl' has no AIE physical plan
 
         output_dir = ctx.project_config.output_dir
         if not output_dir.exists():
@@ -100,7 +103,15 @@ class AIEModel:
         return result.returncode
 
     def compile(self) -> int:
+        if self._pl_only():  # target='pl': compile the hls4ml C-simulation of the PL kernel
+            self._pl_model().compile()
+            return 0
         return self.build(make_target='x86com')
+
+    def _pl_model(self):
+        if self.context.pl_hls_model is None:
+            raise RuntimeError("target='pl': run write() first; it generates the PL model.")
+        return self.context.pl_hls_model
 
     def predict(
         self,
@@ -111,6 +122,13 @@ class AIEModel:
         dequantize_out: bool = True,
     ):
         ctx = self.context
+        if self._pl_only() or simulator == 'pl':
+            # target='pl': hls4ml's C simulation of the whole-model PL kernel (bit-accurate).
+            import numpy as np
+
+            model = self._pl_model()
+            X = np.asarray(X, dtype=np.float32)
+            return np.asarray(model.predict(np.ascontiguousarray(X.reshape(X.shape[0], -1))))
         output_dir = ctx.project_config.output_dir
         if not output_dir.exists():
             raise FileNotFoundError(

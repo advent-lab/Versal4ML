@@ -185,6 +185,8 @@ class AIEBackendContext:
     ir: AIEPipelineIR = field(default_factory=AIEPipelineIR)
     # The source frontend model (hls4ml ModelGraph). 
     source_model: Any = None
+    # target='pl': the hls4ml Vitis model of the whole network (for C-simulation).
+    pl_hls_model: Any = None
 
     def reset_ir(self) -> None:
         self.ir.reset()
