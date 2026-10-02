@@ -209,6 +209,7 @@ class AIEBackend(Backend):
         pl_memory='uram',
         enable_pl_timing=False,
         pl_data_mover_mode='benchmark',
+        pl_io_type='io_parallel',
         shared_buffer_num_buffers=2,
         attention_vertical_keepout=True,
         trace_ir=False,
@@ -231,6 +232,12 @@ class AIEBackend(Backend):
         if str(pl_data_mover_mode).lower() not in _pl_data_mover_modes:
             raise ValueError(f'pl_data_mover_mode must be one of {_pl_data_mover_modes}, got {pl_data_mover_mode!r}.')
         pl_data_mover_mode = str(pl_data_mover_mode).lower()
+
+        # target='pl' only: hls4ml IO type of the whole-model kernel. 'io_stream' moves a sample as a stream of
+        # tokens (last dimension per element), so inputs larger than one 4096-bit stream element can be used.
+        if str(pl_io_type).lower() not in ('io_parallel', 'io_stream'):
+            raise ValueError(f"pl_io_type must be 'io_parallel' or 'io_stream', got {pl_io_type!r}.")
+        pl_io_type = str(pl_io_type).lower()
 
         device_info = copy.deepcopy(self._get_device_info(part))
 
@@ -267,6 +274,7 @@ class AIEBackend(Backend):
                 'PLMemory': pl_memory,
                 'EnablePLTiming': bool(enable_pl_timing),
                 'PLDataMoverMode': pl_data_mover_mode,
+                'PLIOType': pl_io_type,
                 'Memory': device_info.get('Memory'),
                 'MaxMemTileInPorts': int(device_info['MaxMemTileInPorts']),
                 'MaxMemTileOutPorts': int(device_info['MaxMemTileOutPorts']),

@@ -60,9 +60,10 @@ class AIEProjectEmitter:
         part = getattr(ctx.device, 'part', '') or ''
         if not part:
             raise RuntimeError(f'target=\'pl\' needs a Vitis "Part" for {ctx.device.platform!r} in aie_devices.json.')
+        io_type = str(ctx.aie_config.get('PLIOType', 'io_parallel'))
         hls_model = build_pl_hls_model(
             ctx.source_model, output_dir=output_dir / 'pl' / f'{PL_KERNEL_NAME}_hls',
-            project_name=f'{PL_KERNEL_NAME}_hls', part=part,
+            project_name=f'{PL_KERNEL_NAME}_hls', part=part, io_type=io_type,
         )
         ctx.pl_hls_model = hls_model  # kept for the C-simulation predict (simulator='pl')
 
@@ -77,7 +78,7 @@ class AIEProjectEmitter:
             self._render_template(env, kernel['cfg_template'], output_dir / 'pl' / f'{name}.cfg', kernel_ctx)
         self._render_template(env, 'system.cfg.jinja', output_dir / 'system.cfg', system_io)
         self._render_template(env, 'host/host.cpp.jinja', output_dir / 'host' / 'host.cpp', system_io)
-        self._render_template(env, 'host/data.h.jinja', output_dir / 'host' / 'data.h', pl_host_data_context(hls_model, int(ctx.aie_config['BatchSize'])))
+        self._render_template(env, 'host/data.h.jinja', output_dir / 'host' / 'data.h', pl_host_data_context(hls_model, int(ctx.aie_config['BatchSize']), io_type=io_type))
         context = {
             'project_name': ctx.project_config.project_name, 'platform': ctx.device.platform,
             'stamp': ctx.project_config.stamp, 'is_hardware': True, 'pl_only': True, 'pl_plan': system_io['pl_plan'],

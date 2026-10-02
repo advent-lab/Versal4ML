@@ -2,8 +2,14 @@
 
 """Whole-model PL target (``target='pl'``): the entire network runs as ONE hls4ml kernel on the PL.
 
-hls4ml converts the source Keras model itself (Vitis backend, io_parallel); aie4ml only wraps the
-generated top in an AXI-stream kernel and supplies the DDR movers, host, clocks and board build.
+hls4ml converts the source Keras model itself (Vitis backend); aie4ml only wraps the generated top in an
+AXI-stream kernel and supplies the DDR movers, host, clocks and board build.
+
+IO type (``pl_io_type``, default 'io_parallel'):
+  io_parallel  the top takes the whole sample as one array (one stream element per sample; limited to 4096 bits,
+               which rules out e.g. a 64x64 int8 transformer input).
+  io_stream    the top takes the sample as a stream of tokens, one nnet::array of the last dimension per element
+               (needs an hls4ml with io_stream kernels for every layer, e.g. Einsum/LayerNorm/Softmax).
 
 The stock Keras-2 -> Vitis path needs five corrections for a quantized (QKeras) transformer, all
 applied to the parsed layer list / HLS config BEFORE hls4ml builds the model (hls4ml unmodified):
@@ -101,20 +107,25 @@ def _saturating_parameters(cfg) -> None:
                     prec[key] = prec[key].replace('WRAP', 'SAT')
 
 
-def build_pl_hls_model(source_model, *, output_dir: Path, project_name: str, part: str):
-    """Convert the whole source Keras model to an hls4ml Vitis io_parallel ModelGraph (written to
+PL_IO_TYPES = ('io_parallel', 'io_stream')
+
+
+def build_pl_hls_model(source_model, *, output_dir: Path, project_name: str, part: str, io_type: str = 'io_parallel'):
+    """Convert the whole source Keras model to an hls4ml Vitis ModelGraph (``io_type``; written to
     ``output_dir``) with the corrections above. Returns the ModelGraph."""
     import copy
 
     from hls4ml.converters.keras_v2_to_hls import get_model_arch, parse_keras_model
     from hls4ml.model.graph import ModelGraph
 
+    if io_type not in PL_IO_TYPES:
+        raise ValueError(f'pl_io_type must be one of {PL_IO_TYPES}, got {io_type!r}.')
     source_cfg = source_model.config.config
     if 'KerasModel' not in source_cfg:
         raise NotImplementedError("target='pl' currently needs a Keras model (convert_from_keras_model).")
     cfg = copy.deepcopy({k: v for k, v in source_cfg['HLSConfig'].items()})
     conf = {'KerasModel': source_cfg['KerasModel'], 'OutputDir': str(output_dir), 'ProjectName': project_name,
-            'Backend': 'Vitis', 'Part': part, 'IOType': 'io_parallel', 'HLSConfig': cfg}
+            'Backend': 'Vitis', 'Part': part, 'IOType': io_type, 'HLSConfig': cfg}
 
     arch, reader = get_model_arch(conf)
     layers, inputs, outputs, shapes = parse_keras_model(arch, reader)
@@ -137,25 +148,37 @@ _DDR_WORD_BYTES = 64  # the movers move whole 512-bit words
 
 
 _BEAT_BYTES = 16      # one 128-bit AXIS beat
-_FIFO_MAX_BITS = 4096  # hls::stream element limit (one row travels as one stream element)
+_FIFO_MAX_BITS = 4096  # hls::stream element limit (one stream element = one sample, or one token in io_stream)
 
 
-def _tensor_io(var, batch: int):
-    """IO layout of one iteration = ``batch`` rows (samples) of one IO variable.
+def _tensor_io(var, batch: int, io_type: str = 'io_parallel') -> Dict[str, int]:
+    """IO layout of one iteration = ``batch`` samples of one IO variable.
 
-    Returns (elements per row, bit width, beats per row, pad beats per iteration, bytes per iteration).
-    Each row starts on a beat boundary (rows are padded to whole beats); the iteration is padded to
-    whole DDR words, and those trailing pad beats are streamed too (the kernel skips / zero-fills them).
+    A sample travels as ``tokens`` stream elements of ``n`` elements each: io_parallel has one token per sample
+    (the whole tensor); io_stream has one token per position of the leading dims (n = the stream element's array
+    length, i.e. the last dimension). Each token starts on a beat boundary (padded to whole beats); the iteration
+    is padded to whole DDR words, and those trailing pad beats are streamed too (the kernel skips / zero-fills).
+    Keys: n, tokens, bits, token_beats, row_beats (per sample), pad_beats (per iteration), bytes (per iteration).
     """
-    n = int(math.prod(int(d) for d in var.shape))
+    total_elems = int(math.prod(int(d) for d in var.shape))
+    if io_type == 'io_stream':
+        n = int(getattr(var.type, 'n_elem', var.shape[-1])) * int(getattr(var.type, 'n_pack', 1))
+        if total_elems % n:
+            raise NotImplementedError(f'{var.name}: {total_elems} elements are not a whole number of {n}-element tokens.')
+        tokens = total_elems // n
+    else:
+        n, tokens = total_elems, 1
     bits = int(var.type.precision.width)
     if bits % 8 or 128 % bits:
         raise NotImplementedError(f'{var.name}: {bits}-bit elements; the PL stream packing needs 8/16/32/64-bit.')
     if n * bits > _FIFO_MAX_BITS:
-        raise NotImplementedError(f'{var.name}: a {n}x{bits}-bit row exceeds the {_FIFO_MAX_BITS}-bit stream element.')
-    row_beats = -(-n * bits // (8 * _BEAT_BYTES))
+        what = 'token' if io_type == 'io_stream' else 'row (use pl_io_type=\'io_stream\' for a multi-token input)'
+        raise NotImplementedError(f'{var.name}: a {n}x{bits}-bit {what} exceeds the {_FIFO_MAX_BITS}-bit stream element.')
+    token_beats = -(-n * bits // (8 * _BEAT_BYTES))
+    row_beats = tokens * token_beats
     total = -(-batch * row_beats * _BEAT_BYTES // _DDR_WORD_BYTES) * _DDR_WORD_BYTES
-    return n, bits, row_beats, total // _BEAT_BYTES - batch * row_beats, total
+    return {'n': n, 'tokens': tokens, 'bits': bits, 'token_beats': token_beats, 'row_beats': row_beats,
+            'pad_beats': total // _BEAT_BYTES - batch * row_beats, 'bytes': total}
 
 
 def pl_system_context(ctx, hls_model) -> Dict[str, Any]:
@@ -165,8 +188,9 @@ def pl_system_context(ctx, hls_model) -> Dict[str, Any]:
     cfg = ctx.aie_config
     in_var, out_var = hls_model.get_input_variables()[0], hls_model.get_output_variables()[0]
     batch = int(cfg['BatchSize'])  # rows per iteration, as in the AIE flow
-    n_in, in_bits, in_row_beats, in_pad_beats, in_bytes = _tensor_io(in_var, batch)
-    n_out, out_bits, out_row_beats, out_pad_beats, out_bytes = _tensor_io(out_var, batch)
+    io_type = str(cfg.get('PLIOType', 'io_parallel'))
+    tin, tout = _tensor_io(in_var, batch, io_type), _tensor_io(out_var, batch, io_type)
+    in_bytes, out_bytes = tin['bytes'], tout['bytes']
     timing = bool(cfg.get('EnablePLTiming', True))
     mm2s, s2mm, name = _ifm_mover_name(0), _ofm_mover_name(0), PL_KERNEL_NAME
 
@@ -181,14 +205,17 @@ def pl_system_context(ctx, hls_model) -> Dict[str, Any]:
             'name': name, 'pl_compute_clock': True,
             # HLS schedules for the clock the kernel will run at (PLComputeClockFreqMHz).
             'syn_freqhz': int(float(cfg.get('PLComputeClockFreqMHz', 200.0)) * 1e6),
-            'cpp_template': 'pl/compute/hls4ml_whole_model.cpp.jinja',
+            'cpp_template': ('pl/compute/hls4ml_whole_model_stream.cpp.jinja' if io_type == 'io_stream'
+                             else 'pl/compute/hls4ml_whole_model.cpp.jinja'),
             'cfg_template': 'pl/compute/hls4ml_kernel.cfg.jinja',
             'context': {
                 'kernel_name': name, 'hls_proj': f'{name}_hls', 'hls_top': f'{name}_hls',
                 'hls_top_src': f'{name}_hls/firmware/{name}_hls.cpp',
-                'batch': batch,
-                'n_in': n_in, 'in_bits': in_bits, 'in_beats': in_row_beats, 'in_pad_beats': in_pad_beats,
-                'n_out': n_out, 'out_bits': out_bits, 'out_beats': out_row_beats, 'out_pad_beats': out_pad_beats,
+                'batch': batch, 'io_type': io_type,
+                'n_in': tin['n'], 'in_bits': tin['bits'], 'in_beats': tin['row_beats'], 'in_pad_beats': tin['pad_beats'],
+                'in_tokens': tin['tokens'], 'in_token_beats': tin['token_beats'],
+                'n_out': tout['n'], 'out_bits': tout['bits'], 'out_beats': tout['row_beats'],
+                'out_pad_beats': tout['pad_beats'], 'out_tokens': tout['tokens'], 'out_token_beats': tout['token_beats'],
             },
         },
     ]
@@ -235,24 +262,25 @@ def pl_system_context(ctx, hls_model) -> Dict[str, Any]:
     }
 
 
-def pl_host_data_context(hls_model, batch: int, seed: int = 0) -> Dict[str, Any]:
-    """data.h context: one iteration = ``batch`` deterministic pseudo-random rows, quantized to the
-    model's input type, each row on its own whole beats, packed into whole DDR words; plus the output size."""
+def pl_host_data_context(hls_model, batch: int, seed: int = 0, io_type: str = 'io_parallel') -> Dict[str, Any]:
+    """data.h context: one iteration = ``batch`` deterministic pseudo-random samples, quantized to the
+    model's input type, each token (the whole sample in io_parallel) on its own whole beats, packed into whole DDR
+    words; plus the output size."""
     import numpy as np
 
     in_var, out_var = hls_model.get_input_variables()[0], hls_model.get_output_variables()[0]
-    n_in, in_bits, row_beats, _, in_bytes = _tensor_io(in_var, batch)
-    *_, out_bytes = _tensor_io(out_var, batch)
+    tin, tout = _tensor_io(in_var, batch, io_type), _tensor_io(out_var, batch, io_type)
+    n_in, in_bits, in_bytes, out_bytes = tin['n'], tin['bits'], tin['bytes'], tout['bytes']
     prec = in_var.type.precision
     frac = int(prec.width) - int(prec.integer)
     lo, hi = (-(1 << (prec.width - 1)), (1 << (prec.width - 1)) - 1) if prec.signed else (0, (1 << prec.width) - 1)
-    x = np.random.default_rng(seed).uniform(-1.0, 1.0, (batch, n_in))
+    x = np.random.default_rng(seed).uniform(-1.0, 1.0, (batch * tin['tokens'], n_in))  # one row per token
     q = np.clip(np.round(x * (1 << frac)), lo, hi).astype(np.int64) & ((1 << in_bits) - 1)
-    rows = np.frombuffer(q.astype(f'<u{in_bits // 8}').tobytes(), dtype=np.uint8).reshape(batch, -1)
+    toks = np.frombuffer(q.astype(f'<u{in_bits // 8}').tobytes(), dtype=np.uint8).reshape(batch * tin['tokens'], -1)
     raw = np.zeros(in_bytes, dtype=np.uint8)
-    row_bytes = row_beats * _BEAT_BYTES
-    for r in range(batch):
-        raw[r * row_bytes: r * row_bytes + rows.shape[1]] = rows[r]
+    tok_bytes = tin['token_beats'] * _BEAT_BYTES
+    for t in range(batch * tin['tokens']):
+        raw[t * tok_bytes: t * tok_bytes + toks.shape[1]] = toks[t]
     words = [int(v) for v in np.frombuffer(raw.tobytes(), dtype='<u4')]
     return {
         'ifm_packed': words, 'ifm_size_words': len(words),
