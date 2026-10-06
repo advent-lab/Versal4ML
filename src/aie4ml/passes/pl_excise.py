@@ -184,8 +184,9 @@ class ExcisePLNodes(AIEPass):
         """Cut a SUBGRAPH of back-to-back PL layers as ONE PL kernel.
 
         v1 scope: a chain of dense/softmax layers with a single activation input from the AIE and a
-        single output back to the AIE. The tensors between members stay inside the PL kernel, so they
-        leave the IR; their precisions are recorded on the cut for the kernel generator.
+        single output, either back to the AIE or (output-adjacent, see _excise) the model output. The
+        tensors between members stay inside the PL kernel, so they leave the IR; their precisions are
+        recorded on the cut for the kernel generator.
         """
         layers = [self._layer(m) for m in members]
         label = f'{layers[0]}_to_{layers[-1]}'
@@ -208,14 +209,20 @@ class ExcisePLNodes(AIEPass):
         interior = [m.outputs[0] for m in members if m.outputs[0] not in outputs]
         if len(inputs) != 1 or len(outputs) != 1:
             raise NotImplementedError(
-                f'PL subgraph {layers}: needs exactly one input from and one output to the AIE, got '
-                f'inputs={sorted(inputs)} outputs={[t.name for t in outputs]}.'
+                f'PL subgraph {layers}: needs exactly one input from the AIE and one output (to the AIE or '
+                f'the model output), got inputs={sorted(inputs)} outputs={[t.name for t in outputs]}.'
             )
         in_tv, out_tv = next(iter(inputs.values())), outputs[0]
         if in_tv.producer is None:
             raise ValueError(f'PL subgraph {layers}: its input {in_tv.name!r} is a graph input; no AIE stage to cut against.')
-        if out_tv.name in graph.output_tensor_names:
-            raise ValueError(f'PL subgraph {layers}: its output {out_tv.name!r} is the model output.')
+        # OUTPUT-ADJACENT subgraph (as in _excise): its output is the model output, so the fused kernel's
+        # result goes straight to DDR through the model's s2mm. Only with no other consumer of that output.
+        output_adjacent = out_tv.name in graph.output_tensor_names
+        if output_adjacent and out_tv.consumers:
+            raise NotImplementedError(
+                f'PL subgraph {layers}: its output {out_tv.name!r} is the model output AND also feeds '
+                f'layers {[c.name for c in out_tv.consumers]}; that is not supported.'
+            )
         pl_others = [c.name for c in in_tv.consumers if c.name not in names and c.name in self._pl_names]
         if pl_others:
             raise NotImplementedError(f'PL subgraph {layers}: its input {in_tv.name!r} also feeds PL layer(s) {pl_others}.')
@@ -227,7 +234,10 @@ class ExcisePLNodes(AIEPass):
         for t in interior:  # now producer- and consumer-less; it only exists inside the PL kernel
             graph.tensors.pop(t.name, None)
         graph.mark_graph_output(in_tv.name)
-        graph.mark_graph_input(out_tv.name)
+        if output_adjacent:  # PL -> DDR: no longer an AIE graph output (the tensor stays in the IR, as in _excise)
+            graph.output_tensor_names.remove(out_tv.name)
+        else:
+            graph.mark_graph_input(out_tv.name)
         graph.pl_cuts.append(
             PLCut(
                 node_name=f'{label}_aie',
@@ -237,11 +247,12 @@ class ExcisePLNodes(AIEPass):
                 width=width,
                 reduces_features=any(m.op_type in _FEATURE_REDUCTION_OPS for m in members),
                 members=recorded,
+                output_adjacent=output_adjacent,
             )
         )
         print(
             f"[aie4ml] run_on='pl': excised subgraph {layers} from the AIE graph as one PL kernel "
-            f'(AIE -> [{in_tv.name}] -> PL -> {out_tv.name} -> AIE).'
+            f"(AIE -> [{in_tv.name}] -> PL -> {out_tv.name} -> {'DDR (model output)' if output_adjacent else 'AIE'})."
         )
 
     @staticmethod
