@@ -6,8 +6,8 @@
 
 # Versal4ML
 
-**Versal4ML** is an end-to-end compiler that deploys a neural network on heterogenous **AMD Versal** device:
-the **AI Engine (AIE) array** and the **programmable logic (PL)**. From one Keras or ONNX description it deploys a 
+**Versal4ML** is an end-to-end compiler that deploys a neural network on a heterogeneous **AMD Versal** device:
+the **AI Engine (AIE) array** and the **programmable logic (PL)**. From one Keras or ONNX description it deploys a
 complete design that builds with **AMD Vitis** and runs on the board.
 
 
@@ -18,7 +18,7 @@ Versal4ML builds on two open-source compilers:
 - [`hls4ml`](https://github.com/fastmachinelearning/hls4ml), which provides the PL operators. Versal4ML integrates it
   so that single operators, subgraphs or whole models can be moved to the PL.
 
-The decision to partition the operator to AIE-array or the PL is a user choice.
+The decision to place each operator on the AIE array or on the PL is the user's choice.
 
 ## Three implementation styles
 
@@ -31,7 +31,7 @@ The decision to partition the operator to AIE-array or the PL is a user choice.
 
 ## What Versal4ML generates
 
-For one model and one configuration, Versal4ML project contains:
+For one model and one configuration, the Versal4ML project contains:
 
 - **AIE kernels and graph** for the operators placed on the AIE array.
 - **PL kernels** (HLS, from hls4ml) for the operators placed on the PL.
