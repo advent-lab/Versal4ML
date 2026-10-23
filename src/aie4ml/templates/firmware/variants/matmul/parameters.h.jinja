@@ -6,7 +6,7 @@ struct {{L.struct_name}} {
   using a_t = data_t;
   using b_t = rhs_t;
   using c_t = result_t;
-  static constexpr int IN_FEAT = {{ L.n_in | default(P.full_inner_lhs, true) }}; static constexpr int OUT_FEAT = {{ L.n_out | default(P.full_inner_rhs, true) }};
+  static constexpr int IN_FEAT = {{L.n_in}}; static constexpr int OUT_FEAT = {{L.n_out}};
   static constexpr int CAS_LENGTH = {{P.parallelism.cas_length}}; static constexpr int CAS_NUM = {{P.parallelism.cas_num}};
   static constexpr bool TRANSPOSE_A = {{ 'true' if P.flags.transpose_lhs else 'false' }};
   static constexpr bool TRANSPOSE_B = {{ 'true' if P.flags.transpose_rhs else 'false' }};

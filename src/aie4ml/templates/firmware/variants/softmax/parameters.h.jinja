@@ -6,7 +6,6 @@ struct {{L.struct_name}} {
   static constexpr int CAS_LENGTH = {{P.parallelism.cas_length}};
   static constexpr int ROWS = {{P.rows}};
   static constexpr int COLS = {{P.cols}};
-  static constexpr int COLS_VALID = {{P.cols_valid}};
   static constexpr int VEC  = {{P.vec_size}};
   static constexpr int INV_SHIFT = {{P.inv_shift}};
   static constexpr bool USE_CLB = {{ 'true' if P.use_clb else 'false' }};

@@ -227,70 +227,43 @@ class TransportCollector:
         axis_dim = self._view_axis_to_buffer_dim(view, axis)
         total_ports = int(inst.ports.outputs[source_tensor].count)
         end = int(start) + int(extent)
-
-        overlapping = []
+        selected = []
+        ranges = []
+        first_desc = None
         for port in range(total_ports):
             desc = inst.variant.describe_output_staging(producer, inst.config, source_tensor, port, None)
+            first_desc = desc if first_desc is None else first_desc
             port_start, port_end = self._descriptor_axis_range(desc, axis_dim)
-            if port_start < end and port_end > start:
-                overlapping.append((int(port), port_start, port_end, desc))
-
-        if not overlapping:
-            raise NotImplementedError(
-                f'{source_tensor}: slice range [{start}, {end}) overlaps no producer port on axis {axis}.'
-            )
-
-        # Whole-port slice: every overlapping port lies inside the slice, and together
-        # they tile it exactly. This is the case when the producer partitions the SAME
-        # axis being sliced (e.g. a row-partitioned LayerNorm sliced on the token axis).
-        if all(port_start >= start and port_end <= end for _, port_start, port_end, _ in overlapping):
-            ranges = sorted((port_start, port_end) for _, port_start, port_end, _ in overlapping)
-            contiguous = all(left[1] == right[0] for left, right in zip(ranges, ranges[1:]))
-            if ranges[0][0] != start or ranges[-1][1] != end or not contiguous:
+            overlaps = port_start < end and port_end > start
+            if overlaps and not (port_start >= start and port_end <= end):
+                # Sub-port ("packed") slice: the whole slice fits inside one port.
+                # Read the requested sub-range directly via offset_base + a
+                # narrowed buffer_dimension. This covers the class-token slice
+                # (token 0 along the un-partitioned M axis), which can never
+                # align to a port boundary because M is never split into ports.
+                if port_start <= start and port_end >= end:
+                    dims = list(desc['buffer_dimension'])
+                    dims[axis_dim] = int(extent)
+                    base = tuple(int(start) if dim == axis_dim else 0 for dim in range(len(dims)))
+                    return (int(port),), base, tuple(dims)
                 raise NotImplementedError(
-                    f'{source_tensor}: slice range [{start}, {end}) does not align exactly with producer ports.'
+                    f'{source_tensor}: slice range [{start}, {end}) crosses producer port {port} '
+                    f'range [{port_start}, {port_end}); packed slice/relay is not implemented.'
                 )
-            dims = list(overlapping[0][3]['buffer_dimension'])
-            dims[axis_dim] = int(extent)
-            base = tuple(int(start) if dim == axis_dim else 0 for dim in range(len(dims)))
-            return tuple(port for port, _, _, _ in overlapping), base, tuple(dims)
-
-        # Sub-port ("packed") slice: exactly ONE port overlaps and it strictly contains
-        # the slice, so the sub-range can be read via offset_base + a narrowed
-        # buffer_dimension. This covers the class-token slice (token 0 of a
-        # row-partitioned producer, which lands wholly inside that producer's port 0).
-        #
-        # The single-port requirement is load-bearing. If the producer partitions a
-        # DIFFERENT axis than the one being sliced (e.g. a feature-partitioned residual
-        # Add sliced on the token axis), then EVERY port spans the full slice range on
-        # the slice axis and each holds a different piece of the other axis. Returning
-        # the first such port would silently drop the data in all the others -- a
-        # miscompile, not an error. Refuse instead: the producer must be re-staged to
-        # partition the slice axis (see the elementwise 'staging_contract' override).
-        if len(overlapping) == 1:
-            port, port_start, port_end, desc = overlapping[0]
-            if port_start <= start and port_end >= end:
-                dims = list(desc['buffer_dimension'])
-                dims[axis_dim] = int(extent)
-                base = tuple(int(start) if dim == axis_dim else 0 for dim in range(len(dims)))
-                return (port,), base, tuple(dims)
+            if overlaps:
+                selected.append(port)
+                ranges.append((port_start, port_end))
+        ordered_ranges = sorted(ranges)
+        contiguous = all(left[1] == right[0] for left, right in zip(ordered_ranges, ordered_ranges[1:]))
+        if not selected or ordered_ranges[0][0] != start or ordered_ranges[-1][1] != end or not contiguous:
             raise NotImplementedError(
-                f'{source_tensor}: slice range [{start}, {end}) crosses producer port {port} '
-                f'range [{port_start}, {port_end}); packed slice/relay is not implemented.'
+                f'{source_tensor}: slice range [{start}, {end}) does not align exactly with producer ports.'
             )
 
-        spanning = [p for p, port_start, port_end, _ in overlapping if port_start <= start and port_end >= end]
-        if len(spanning) > 1:
-            raise NotImplementedError(
-                f'{source_tensor}: slice range [{start}, {end}) on axis {axis} is spanned by '
-                f'{len(spanning)} producer ports {spanning} of {producer.name!r}, i.e. the producer '
-                f'partitions a different axis than the one being sliced. Each port holds only part of '
-                f'the sliced data, so no single-port read is correct. Re-stage the producer to partition '
-                f'axis {axis} (for an elementwise op, pin staging_contract).'
-            )
-        raise NotImplementedError(
-            f'{source_tensor}: slice range [{start}, {end}) does not align exactly with producer ports.'
-        )
+        dims = list(first_desc['buffer_dimension'])
+        dims[axis_dim] = int(extent)
+        base = tuple(int(start) if dim == axis_dim else 0 for dim in range(len(dims)))
+        return tuple(selected), base, tuple(dims)
 
     def _concat_connections(
         self,

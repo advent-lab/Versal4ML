@@ -51,7 +51,7 @@ class MatmulOpImplVariant(_BaseDenseMatmulVariant):
         io_route, _, _ = parse_directives(directives)
         precision = _resolve_numeric(node, device)
         microtiling = _resolve_tile_cfg(node, device, precision['lhs'], precision['rhs'])
-        tiling = _resolve_parallelism(node, device, microtiling, precision, directives)
+        tiling = _resolve_parallelism(node, device, microtiling, precision)
         io_views = _build_matmul_io_views(node, microtiling, tiling)
 
         lhs_tensor = input_tensor_for_role(node, 'lhs')

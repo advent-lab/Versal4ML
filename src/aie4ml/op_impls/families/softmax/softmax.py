@@ -94,16 +94,6 @@ class SoftmaxHccsI8OpImplVariant(OpImplVariant):
                 'pad the softmax dimension before lowering.'
             )
 
-        # The key axis is padded up to a vec_size multiple upstream; cols_valid is
-        # the logical key count. The kernel masks the pad lanes [cols_valid, full_inner)
-        # out of the max/sum and writes 0 for them, so attn·V's reduction over the
-        # padded keys contributes nothing. Default: no padding (cols_valid == stride).
-        cols_valid = int((directives or {}).get('cols_valid', full_inner))
-        if not 1 <= cols_valid <= full_inner:
-            raise ValueError(
-                f'{node.name}: cols_valid={cols_valid} must be in [1, {full_inner}] (softmax key stride).'
-            )
-
         cas_length = int(parallel_cfg.get('cas_length', 1))
         if cas_length != 1:
             raise ValueError(f'{node.name}: HCCS Softmax requires cas_length=1, got {cas_length}.')
@@ -142,7 +132,6 @@ class SoftmaxHccsI8OpImplVariant(OpImplVariant):
             parallelism=ParallelismConfig(cas_num=int(cas_num)),
             param_sets=int(infer_hccs_param_sets(hccs)),
             vec_size=int(vec_size),
-            cols_valid=cols_valid,
             inv_shift=int(hccs.get('inv_shift', DEFAULT_INV_SHIFT)),
             use_clb=bool(hccs.get('use_clb', False)),
             io_views=io_views,

@@ -765,15 +765,6 @@ def build_system_io(model_or_ctx) -> Dict[str, Any]:
     # Feed movers for input-adjacent PL kernels hold their own ping-pong buffers.
     ifm_banks += [(m['n_streams'], m['ifm_per_stream']) for m in pl_plan['host'].get('pl_feed_movers', [])]
 
-    # We need to provide each input with its own ping-pong depth: mover i (wired to PLIO_ifm_i) gets the depth
-    # of the i-th input PLIO port
-    if pl_data_mover_mode == 'memory_stream':
-        ifm_movers = pl_plan['host'].get('ifm_movers', [])
-        for kernel in pl_plan['kernels']:
-            for i in range(len(ifm_movers)):
-                if kernel['name'] == ifm_movers[i]:
-                    kernel['context']['ifm_per_stream'] = ifm_port_depths[i]
-                    break
     # On-chip budget is mode-specific, but BOTH count in BLOCKS -- the buffers are 512-bit
     # words, so each per-stream bank is width-pinned to 8 URAM/BRAM blocks regardless of depth
     # (a byte budget badly under-counts):

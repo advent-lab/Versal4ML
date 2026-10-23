@@ -24,32 +24,11 @@ inline __attribute__((always_inline)) void softmax_i8<ConfigT>::softmax_row(
     int8_t S,
     uint8_t DMAX) {
     constexpr int VEC = ConfigT::VEC;
-    // COLS is the (32-aligned) physical stride of the key axis; COLS_VALID is the
-    // logical number of keys. When COLS_VALID is not a multiple of VEC the last
-    // vector is partial: its lanes >= TAIL are padding and must be excluded from
-    // the max and the sum so they do not perturb the softmax. TAIL==0 is the
-    // fully-aligned case and every branch below is compiled out (if constexpr),
-    // keeping that path byte-identical to the unmasked kernel.
     constexpr int VECS = COLS / VEC;
-    constexpr int TAIL = ConfigT::COLS_VALID % VEC;
-    constexpr int LAST = VECS - 1;
-
-    aie::mask<VEC> tail_mask;
-    if constexpr (TAIL != 0) {
-        alignas(32) int16 idx_arr[VEC];
-        for (int j = 0; j < VEC; ++j) idx_arr[j] = (int16)j;
-        tail_mask = aie::lt(aie::load_v<VEC>(idx_arr), (int16)TAIL);
-    }
-
     auto vin_it = aie::cbegin_vector<VEC>(in_ptr);
-    aie::vector<int8, VEC> vmax = aie::broadcast<int8, VEC>((int8)-128);
-    for (int i = 0; i < VECS; ++i) {
-        aie::vector<int8, VEC> x = *vin_it++;
-        if constexpr (TAIL != 0) {
-            if (i == LAST)
-                x = aie::select(aie::broadcast<int8, VEC>((int8)-128), x, tail_mask);
-        }
-        vmax = aie::max(vmax, x);
+    aie::vector<int8, VEC> vmax = *vin_it++;
+    for (int i = 1; i < VECS; ++i) {
+        vmax = aie::max(vmax, *vin_it++);
     }
     int8 max_val = aie::reduce_max(vmax);
 
@@ -79,10 +58,6 @@ inline __attribute__((always_inline)) void softmax_i8<ConfigT>::softmax_row(
         // Clipping here lets calibrated params (far keys -> 0) work, and is a no-op when the
         // score is already non-negative (the placeholder/legal case) -> no regression.
         score16 = aie::max(score16, aie::broadcast<int16, VEC>((int16)0));
-        if constexpr (TAIL != 0) {
-            if (i == LAST)
-                score16 = aie::select(aie::zeros<int16, VEC>(), score16, tail_mask);
-        }
 
         acc_sum = aie::add(acc_sum, aie::from_vector<acc32>(score16));  // sum of RELU'd scores
         *scratch_it++ = score16;

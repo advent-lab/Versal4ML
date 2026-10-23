@@ -4,7 +4,6 @@ import copy
 
 from ...ir import get_backend_context
 from ..base import AIEPass
-from .boundary import row_complete_writer_count
 
 
 class LegalizeFanoutEntries(AIEPass):
@@ -39,16 +38,6 @@ class LegalizeFanoutEntries(AIEPass):
                 replica = copy.copy(entry)
                 replica.consumers = [conn]
                 replica.graph_output = False
-                # A graph input has no on-chip producer, so the external feed can
-                # adopt each consumer's own port count. Without this, a fanned-out
-                # graph input inherits max(consumer ports) and mismatches consumers
-                # that take fewer ports (e.g. LayerNorm=8 vs a residual add=1).
-                if replica.producer.node is None and conn.consumer is not None:
-                    inst = ctx.ir.execution.get(conn.consumer.node.name)
-                    total = inst.ports.inputs[conn.consumer.tensor].count
-                    replica.producer_port_count = row_complete_writer_count(
-                        ctx, entry.logical_tensor, len(conn.consumer.selected_ports(total))
-                    )
                 rewritten.append(replica)
 
         state['entries'] = rewritten
