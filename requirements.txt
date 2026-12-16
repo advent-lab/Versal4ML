@@ -18,6 +18,8 @@ google-auth-oauthlib==1.0.0
 google-pasta==0.2.0
 grpcio==1.76.0
 h5py==3.15.1
+# hls4ml: upstream hls4ml at commit f2fa1e6e (2026-04-10), the version the experiments were generated with
+hls4ml @ git+https://github.com/fastmachinelearning/hls4ml.git@f2fa1e6e082ec5f172f5ddaef99af87e8b61cba7
 idna==3.11
 ipykernel==7.1.0
 ipython==9.9.0
