@@ -4,20 +4,6 @@
 
 --fc0 ... --fc4   AIEs per Dense layer, cascade number x cascade length (e.g. 2x1); left out: the compiler's choice.
 
-Model: 5 Dense layers 256 -> 128 -> 128 -> 128 -> 128 -> 8
-(int8, ReLU between them), 8 rows per inference: the widths in Table I of Ma et al., FPL 2026. Random weights.
-
-Run (build, then the board run; table4.sh runs both commands):
-    unset LD_LIBRARY_PATH
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/env_source_nogit.sh advent_vek_2025_2
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/venv/bin/activate
-    cd /mnt/vault1/kmhatre/workspace/aie4ml_advent/isfpga_exp/real_networks
-    python real_qubit.py > qubit.log 2>&1
-    python ../../scripts/hw_deploy.py qubit/proj/output/sd_card 5000 \
-        --out-dir qubit --timeout 120 >> qubit.log 2>&1
-
-Results in qubit[_<option>-<value> ...]/ next to this script:
-proj/ is the design, hwrun_<time>.log the board run ("round trip" = latency, "us/iter" = interval).
 """
 import argparse
 import os

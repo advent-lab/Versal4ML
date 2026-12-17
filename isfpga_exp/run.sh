@@ -1,5 +1,5 @@
 #!/bin/bash
-# Versal4ML paper's results
+# Versal4ML paper's results (set BOARD_IP in scripts/common.sh first)
 #   ./isfpga_exp/run.sh > isfpga_exp/run.out 2>&1
 
 cd "$(dirname "$0")/scripts" || exit 1

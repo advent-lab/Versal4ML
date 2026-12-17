@@ -9,22 +9,6 @@ rest on the AIE.
                      number x cascade length (e.g. 2x1). Left out: the compiler's choice.
                      Q/K/V and FC1 need cascade length 1 (they read from a LayerNorm on the PL).
 --sm-rf, --ln-rf     reuse factor of the softmax / of the LayerNorms on the PL; left out: the compiler's default.
-
-Model: transformer/Gravitational_wave/Gravitational_wave.py from git 38c94b0^, random weights. 3 encoder blocks are
-built, one more than the paper's network, as in that script. The sigmoid runs on the host (the model returns the logit).
-Note: the PL softmax ignores `cols_valid`, so the padded keys take softmax mass (an AIE softmax would be exact).
-
-Run (build, then the board run; table4.sh runs both commands):
-    unset LD_LIBRARY_PATH
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/env_source_nogit.sh advent_vek_2025_2
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/venv/bin/activate
-    cd /mnt/vault1/kmhatre/workspace/aie4ml_advent/isfpga_exp/real_networks
-    python real_gravitational_wave.py > gravitational_wave.log 2>&1
-    python ../../scripts/hw_deploy.py gravitational_wave/proj/output/sd_card 5000 \
-        --out-dir gravitational_wave --timeout 120 >> gravitational_wave.log 2>&1
-
-Results in gravitational_wave[_<option>-<value> ...]/ next to this script:
-proj/ is the design, hwrun_<time>.log the board run ("round trip" = latency, "us/iter" = interval).
 """
 import argparse
 import os

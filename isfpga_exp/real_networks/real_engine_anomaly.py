@@ -7,21 +7,6 @@
                      number x cascade length (e.g. 2x1). Left out: the compiler's choice.
 --sm-rf              reuse factor of the softmax on the PL; left out: the compiler's default.
 
-Model: transformer/Engine_anomaly/Engine_anomaly.py from git 38c94b0^, 3 encoder blocks, random weights. The host
-takes row 0 of the output and the 2 real classes.
-Note: the PL softmax ignores `cols_valid`, so the padded keys take softmax mass (an AIE softmax would be exact).
-
-Run (build, then the board run; table4.sh runs both commands):
-    unset LD_LIBRARY_PATH
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/env_source_nogit.sh advent_vek_2025_2
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/venv/bin/activate
-    cd /mnt/vault1/kmhatre/workspace/aie4ml_advent/isfpga_exp/real_networks
-    python real_engine_anomaly.py > engine_anomaly.log 2>&1
-    python ../../scripts/hw_deploy.py engine_anomaly/proj/output/sd_card 5000 \
-        --out-dir engine_anomaly --timeout 120 >> engine_anomaly.log 2>&1
-
-Results in engine_anomaly[_<option>-<value> ...]/ next to this script:
-proj/ is the design, hwrun_<time>.log the board run ("round trip" = latency, "us/iter" = interval).
 """
 import argparse
 import os

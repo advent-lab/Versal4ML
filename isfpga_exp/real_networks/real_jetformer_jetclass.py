@@ -9,23 +9,6 @@
                      --fc1 left out gets cascade number 4, as in the original script.
 --sm-rf              reuse factor of the softmax on the PL; left out: 16, as in the original script (1 would
                      need 2,560 DSPs, more than the VEK280's 1,312).
-
-Model: transformer/JetFormer_JetClass/JetFormer_JetClass.py from git 38c94b0^, random weights. 1 encoder block is
-built, as in that script (the paper's network has 10). The host does the particle embedding and the CLS prepend (the
-model takes the embedded tokens, token 0 = CLS), and takes row 0 of the output and the log of the probabilities.
-Note: the PL softmax ignores `cols_valid`, so the padded keys take softmax mass (an AIE softmax would be exact).
-
-Run (build, then the board run; table4.sh runs both commands):
-    unset LD_LIBRARY_PATH
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/env_source_nogit.sh advent_vek_2025_2
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/venv/bin/activate
-    cd /mnt/vault1/kmhatre/workspace/aie4ml_advent/isfpga_exp/real_networks
-    python real_jetformer_jetclass.py > jetformer_jetclass.log 2>&1
-    python ../../scripts/hw_deploy.py jetformer_jetclass/proj/output/sd_card 5000 \
-        --out-dir jetformer_jetclass --timeout 120 >> jetformer_jetclass.log 2>&1
-
-Results in jetformer_jetclass[_<option>-<value> ...]/ next to this script:
-proj/ is the design, hwrun_<time>.log the board run ("round trip" = latency, "us/iter" = interval).
 """
 import argparse
 import os
