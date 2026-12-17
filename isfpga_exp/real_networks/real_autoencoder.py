@@ -3,21 +3,6 @@
     python real_autoencoder.py [--fc0 NxL] ... [--fc8 NxL]
 
 --fc0 ... --fc8   AIEs per Dense layer, cascade number x cascade length (e.g. 2x1); left out: the compiler's choice.
-
-Model: 9 Dense layers 128 -> 128 -> 128 -> 128 -> 128 -> 8 -> 128 -> 128 -> 128 -> 128
-(int8, ReLU between them), 8 rows per inference: the widths in Table I of Ma et al., FPL 2026. Random weights.
-
-Run (build, then the board run; table4.sh runs both commands):
-    unset LD_LIBRARY_PATH
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/env_source_nogit.sh advent_vek_2025_2
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/venv/bin/activate
-    cd /mnt/vault1/kmhatre/workspace/aie4ml_advent/isfpga_exp/real_networks
-    python real_autoencoder.py > autoencoder.log 2>&1
-    python ../../scripts/hw_deploy.py autoencoder/proj/output/sd_card 5000 \
-        --out-dir autoencoder --timeout 120 >> autoencoder.log 2>&1
-
-Results in autoencoder[_<option>-<value> ...]/ next to this script:
-proj/ is the design, hwrun_<time>.log the board run ("round trip" = latency, "us/iter" = interval).
 """
 import argparse
 import os

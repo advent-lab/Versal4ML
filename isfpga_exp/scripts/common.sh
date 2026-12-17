@@ -4,7 +4,8 @@ EXP=$REPO/isfpga_exp
 MLP=$EXP/mlp                                # the tutorial-style scripts, one folder per kind of model
 TRANSFORMER=$EXP/transformer
 REAL=$EXP/real_networks
-DEPLOY=$REPO/scripts/hw_deploy.py            # runs a built design on the VEK280
+BOARD_IP=0.0.0.0                            # IP address of the VEK280 for the board runs: set it before running
+DEPLOY="$REPO/scripts/hw_deploy.py --ip $BOARD_IP"   # runs a built design on the VEK280
 unset LD_LIBRARY_PATH
 # AMD tools: Vitis 2025.2, the Versal common image 2025.2 and XRT 2025.2 (change the paths to your install)
 # source /mnt/vault2/tools/AMD/2025.2/Vitis/settings64.sh > /dev/null 2>&1

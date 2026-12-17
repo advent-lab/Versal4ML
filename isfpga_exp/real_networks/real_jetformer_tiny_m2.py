@@ -8,22 +8,6 @@
                      number x cascade length (e.g. 2x1). Left out: the compiler's choice.
 --sm-rf              reuse factor of the softmax on the PL; left out: the compiler's default.
 
-Model: transformer/JetFormer_tiny_M2/JetFormer_tiny_M2.py from git 38c94b0^, 6 encoder blocks, random weights.
-The host does the particle embedding and the CLS prepend (the model takes the embedded tokens, token 0 = CLS), and
-takes row 0 of the output and the log of the probabilities.
-Note: the PL softmax ignores `cols_valid`, so the padded keys take softmax mass (an AIE softmax would be exact).
-
-Run (build, then the board run; table4.sh runs both commands):
-    unset LD_LIBRARY_PATH
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/env_source_nogit.sh advent_vek_2025_2
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/venv/bin/activate
-    cd /mnt/vault1/kmhatre/workspace/aie4ml_advent/isfpga_exp/real_networks
-    python real_jetformer_tiny_m2.py > jetformer_tiny_m2.log 2>&1
-    python ../../scripts/hw_deploy.py jetformer_tiny_m2/proj/output/sd_card 5000 \
-        --out-dir jetformer_tiny_m2 --timeout 120 >> jetformer_tiny_m2.log 2>&1
-
-Results in jetformer_tiny_m2[_<option>-<value> ...]/ next to this script:
-proj/ is the design, hwrun_<time>.log the board run ("round trip" = latency, "us/iter" = interval).
 """
 import argparse
 import os

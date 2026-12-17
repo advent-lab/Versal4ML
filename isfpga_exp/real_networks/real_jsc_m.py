@@ -3,21 +3,6 @@
     python real_jsc_m.py [--fc0 NxL] [--fc1 NxL] [--fc2 NxL] [--fc3 NxL] [--logits NxL]
 
 --fc0 ... --logits   AIEs per Dense layer, cascade number x cascade length (e.g. 2x1); left out: the compiler's choice.
-
-Model: transformer/JSC_M/JSC_M.py from git 38c94b0^, random weights, batch 1. The host flattens 64 particles x 16
-features into 1024 values; Dense 64, 32, 32, 32 (ReLU), Dense 5 (padded to 64 lanes), softmax over the 5 classes.
-
-Run (build, then the board run; table4.sh runs both commands):
-    unset LD_LIBRARY_PATH
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/env_source_nogit.sh advent_vek_2025_2
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/venv/bin/activate
-    cd /mnt/vault1/kmhatre/workspace/aie4ml_advent/isfpga_exp/real_networks
-    python real_jsc_m.py > jsc_m.log 2>&1
-    python ../../scripts/hw_deploy.py jsc_m/proj/output/sd_card 5000 \
-        --out-dir jsc_m --timeout 120 >> jsc_m.log 2>&1
-
-Results in jsc_m[_<option>-<value> ...]/ next to this script:
-proj/ is the design, hwrun_<time>.log the board run ("round trip" = latency, "us/iter" = interval).
 """
 import argparse
 import os

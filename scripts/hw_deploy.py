@@ -7,20 +7,10 @@ Workflow:
   3. Run  ./host.exe a.xclbin <n_iter>  on the board, capturing its output
   4. Save all output to  SD_DIR/hwrun_<timestamp>.log
 
-The board IP is read from a report file the board appends to at boot (default
-~/VEK280/board_ip.txt, last line = live IP) and is RE-READ after the reboot, since the IP can
-change. Override with --ip to pin it.
-
-All board interaction runs inside a tmux session ('board' by default) for visibility -- attach
-with `tmux attach -t board` to watch live. The run step is given a timeout (default 60 s); if it
-does not finish in that window the board is treated as hung: the command is cancelled (Ctrl-C)
-and the script returns. Success is the host's exit code (0 = OK).
-
 Usage:
-  run_hw_board.py SD_DIR [N_ITER] [--ip IP] [--ip-file FILE] [--user root]
-                  [--timeout 60] [--no-reboot] [--dry-run]
+  hw_deploy.py SD_DIR [N_ITER] --ip IP [--user root] [--timeout 60] [--no-reboot] [--dry-run]
 Example:
-  run_hw_board.py path/to/sd_card 100
+  hw_deploy.py path/to/sd_card 100 --ip 192.168.1.10
 """
 
 import argparse
@@ -33,42 +23,16 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-DEFAULT_IP_FILE = "~/VEK280/board_ip.txt"   # board appends its IP here at boot; last line = live IP
-DEFAULT_IP = "10.218.101.111"               # fallback when --ip absent and the report file has none
 REMOTE_DIR = "/run/media/mmcblk0p1"         # SD-card boot partition mount on the board
 DEFAULT_SESSION = "board_run_hw"
 
 RUN_TIMEOUT = 60       # s to wait for host.exe to finish before declaring a hang
 COPY_TIMEOUT = 600     # s for the scp of the SD files
 REBOOT_SETTLE = 20     # s to let the board actually go down before polling for it
-REBOOT_WAIT = 600      # s to wait for the board to come back after reboot (2026-09-23: 240 was too short after a power-cycle; the IP is re-read from the report file while polling)
+REBOOT_WAIT = 600      # s to wait for the board after a reboot (2026-09-23: 240 was too short after a power-cycle)
 
 # ssh/scp options: auto-accept the board host key, never prompt (key-based), fail fast.
 SSH_OPTS = "-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10"
-
-
-def read_board_ip(path):
-    """Latest board IP = the last IPv4 on the last non-empty line of `path`, or None.
-
-    Matches what the board's reporter writes ("<date> <time> <hostname> <ip>")."""
-    file = Path(path).expanduser()
-    if not file.is_file():
-        return None
-    lines = [ln for ln in file.read_text().splitlines() if ln.strip()]
-    if not lines:
-        return None
-    ips = re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", lines[-1])
-    return ips[-1] if ips else None
-
-
-def resolve_ip(args):
-    """Resolve the board IP and its source: --ip override, else the report file, else fallback."""
-    if args.ip:
-        return args.ip, "--ip"
-    ip = read_board_ip(args.ip_file)
-    if ip:
-        return ip, args.ip_file
-    return DEFAULT_IP, f"fallback (no --ip; none in {args.ip_file})"
 
 
 def board_target(user, ip):
@@ -148,20 +112,16 @@ def run_in_tmux(session, shell_cmd, timeout, marker):
         kill_session(session)                                   # kill when its use is done
 
 
-def wait_for_board(user, settle, timeout, fixed_ip=None, ip_file=None):
-    """Wait for the board to answer ssh after a reboot. When the IP is not pinned, RE-READ it
-    from the report file each poll (it can change on reboot). Returns the live IP, or None."""
+def wait_for_board(user, ip, settle, timeout):
+    """Wait for the board to answer ssh at `ip` after a reboot. Returns True once it does, False on timeout."""
     print(f"  {settle}s settle, then polling ssh for up to {timeout}s ...")
     time.sleep(settle)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        ip = fixed_ip or read_board_ip(ip_file)
-        if ip:
-            probe = ["ssh", *shlex.split(SSH_OPTS), board_target(user, ip), "true"]
-            if subprocess.run(probe, capture_output=True).returncode == 0:
-                return ip
+        if board_reachable(user, ip):
+            return True
         time.sleep(5)
-    return None
+    return False
 
 
 def board_reachable(user, ip):
@@ -186,9 +146,7 @@ def main():
     parser = argparse.ArgumentParser(description="Deploy a directory to a board, reboot, and run host.exe.")
     parser.add_argument("sd_dir", help="local SD-card directory whose files are copied to the board")
     parser.add_argument("n_iter", nargs="?", default="1", help="iterations for ./host.exe (default 1)")
-    parser.add_argument("--ip", help="pin the board IP (default: read from --ip-file, then a fallback)")
-    parser.add_argument("--ip-file", default=DEFAULT_IP_FILE,
-                        help=f"board IP report file (default {DEFAULT_IP_FILE})")
+    parser.add_argument("--ip", required=True, help="the board's IP address")
     parser.add_argument("--user", default="root", help="board login user (default root)")
     parser.add_argument("--remote", default=REMOTE_DIR, help=f"board dir (default {REMOTE_DIR})")
     parser.add_argument("--out-dir", type=Path, default=None,
@@ -214,7 +172,7 @@ def main():
         if not (sd / required).exists():
             print(f"WARNING: {required} not found in {sd}", file=sys.stderr)
 
-    ip, ip_src = resolve_ip(args)
+    ip = args.ip
     target = board_target(args.user, ip)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     # Keep the log/marker OUT of sd -- the whole sd dir is scp'd to the board, so anything left
@@ -228,7 +186,7 @@ def main():
     marker = out_dir / f".hwrun_{ts}.marker"
     q_log, q_sd = shlex.quote(str(log)), shlex.quote(str(sd))
 
-    print(f"Board run: {target}  (ip from {ip_src})  sd={sd}  n_iter={args.n_iter}")
+    print(f"Board run: {target}  sd={sd}  n_iter={args.n_iter}")
     print(f"  log:     {log}")
     print(f"  watch:   tmux attach -t {args.session}")
 
@@ -236,16 +194,14 @@ def main():
         print("\n[dry-run] would run, in the tmux pane:")
         print(f"  1. {copy_command(target, q_sd, args.remote, q_log)}")
         if not args.no_reboot:
-            print(f"  2. {reboot_command(target, q_log)}   (then re-read IP + wait for ssh)")
+            print(f"  2. {reboot_command(target, q_log)}   (then wait for ssh)")
         print(f"  3. {run_command(target, args.remote, args.n_iter, q_log)}   (timeout {args.timeout}s)")
         return 0
 
     # Make sure the board is reachable before doing anything. If ssh fails, pause and let the user
-    # check the board, then retry -- its IP may have changed, so re-read the report file each time.
+    # check the board, then retry.
     while not board_reachable(args.user, ip):
-        prompt_check_board(f"Cannot reach the board over ssh at {ip} (from {ip_src}).")
-        ip, ip_src = resolve_ip(args)
-    target = board_target(args.user, ip)
+        prompt_check_board(f"Cannot reach the board over ssh at {ip}.")
 
     log.write_text(f"# HW run {ts}  target={target}  sd={sd}  n_iter={args.n_iter}\n")
 
@@ -263,24 +219,18 @@ def main():
         print("ERROR: scp reported errors -- copy incomplete (see log).", file=sys.stderr)
         return 1
 
-    # 2. Reboot after the copy and wait for the board to return (its IP may change -> re-read).
+    # 2. Reboot after the copy and wait for the board to return.
     if not args.no_reboot:
         print("Step 2/3: reboot board")
         # Fire the reboot in its own session and don't wait for it -- the ssh connection just
         # drops as the board goes down (it would never "complete"). Kill it once the board is back.
         kill_session(args.session)
         tmux("new-session", "-d", "-s", args.session, reboot_command(target, q_log), check=True)
-        new_ip = wait_for_board(args.user, REBOOT_SETTLE, args.reboot_wait,
-                                fixed_ip=args.ip, ip_file=args.ip_file)
+        back = wait_for_board(args.user, ip, REBOOT_SETTLE, args.reboot_wait)
         kill_session(args.session)
-        while not new_ip:
-            prompt_check_board(f"Board did not come back within {args.reboot_wait}s (last IP {ip}). "
-                               f"Check {Path(args.ip_file).expanduser()} for its new IP.")
-            new_ip = wait_for_board(args.user, 0, args.reboot_wait,
-                                    fixed_ip=args.ip, ip_file=args.ip_file)
-        if new_ip != ip:
-            print(f"  board came back at {new_ip} (was {ip})")
-        ip, target = new_ip, board_target(args.user, new_ip)
+        while not back:
+            prompt_check_board(f"Board did not come back at {ip} within {args.reboot_wait}s.")
+            back = wait_for_board(args.user, ip, 0, args.reboot_wait)
     else:
         print("Step 2/3: reboot skipped (--no-reboot)")
 

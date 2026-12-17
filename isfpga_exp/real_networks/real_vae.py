@@ -3,21 +3,6 @@
     python real_vae.py [--fc0 NxL] ... [--fc5 NxL]
 
 --fc0 ... --fc5   AIEs per Dense layer, cascade number x cascade length (e.g. 2x1); left out: the compiler's choice.
-
-Model: 6 Dense layers 64 -> 128 -> 64 -> 16 -> 64 -> 128 -> 64
-(int8, ReLU between them), 8 rows per inference: the widths in Table I of Ma et al., FPL 2026. Random weights.
-
-Run (build, then the board run; table4.sh runs both commands):
-    unset LD_LIBRARY_PATH
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/env_source_nogit.sh advent_vek_2025_2
-    source /mnt/vault1/kmhatre/workspace/aie4ml_advent/venv/bin/activate
-    cd /mnt/vault1/kmhatre/workspace/aie4ml_advent/isfpga_exp/real_networks
-    python real_vae.py > vae.log 2>&1
-    python ../../scripts/hw_deploy.py vae/proj/output/sd_card 5000 \
-        --out-dir vae --timeout 120 >> vae.log 2>&1
-
-Results in vae[_<option>-<value> ...]/ next to this script:
-proj/ is the design, hwrun_<time>.log the board run ("round trip" = latency, "us/iter" = interval).
 """
 import argparse
 import os
